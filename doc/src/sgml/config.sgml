@@ -3075,6 +3075,60 @@ include_dir 'conf.d'
         </para>
        </listitem>
       </varlistentry>
+
+      <varlistentry id="guc-defer-relation-unlink" xreflabel="defer_relation_unlink">
+       <term><varname>defer_relation_unlink</varname> (<type>boolean</type>)
+       <indexterm>
+        <primary><varname>defer_relation_unlink</varname> configuration parameter</primary>
+       </indexterm>
+       </term>
+       <listitem>
+        <para>
+         When enabled, post-commit relation unlinking (such as
+         <command>DROP TABLE</command>, SQL <command>TRUNCATE</command>, and
+         table rewrites) and standby WAL replay of relation drops detach
+         eligible relation segments via <function>rename</function> into
+         per-tablespace staging directories under <filename>pgsql_tmp/</filename>,
+         and a background relation reclaimer process truncates and unlinks
+         them asynchronously.  On primaries, main-fork segment 0 remains
+         synchronous and tombstoned until the next checkpoint; on physical
+         standbys and non-main forks, segment 0 is also deferred once eligible.
+         <command>DROP DATABASE</command> directory removal and
+         <command>VACUUM</command> tail truncation remain synchronous.  If this
+         parameter is disabled in configuration and the server is restarted
+         while detached batches remain on disk, the relation reclaimer still
+         starts to drain those batches asynchronously and exits once empty.
+         The default is
+         <literal>off</literal>.  This parameter can only be set in the
+         <filename>postgresql.conf</filename> file or on the server command
+         line.
+        </para>
+       </listitem>
+      </varlistentry>
+
+      <varlistentry id="guc-defer-relation-unlink-min-size" xreflabel="defer_relation_unlink_min_size">
+       <term><varname>defer_relation_unlink_min_size</varname> (<type>integer</type>)
+       <indexterm>
+        <primary><varname>defer_relation_unlink_min_size</varname> configuration parameter</primary>
+       </indexterm>
+       </term>
+       <listitem>
+        <para>
+         Sets the minimum size of a single-segment relation fork before its
+         truncation and unlinking are deferred when
+         <xref linkend="guc-defer-relation-unlink"/> is enabled.  Smaller
+         single-segment forks are truncated and unlinked synchronously to
+         avoid directory synchronization overhead on tiny relations.  On
+         primaries, single-segment main forks stay synchronous regardless of
+         this setting, so it governs standby main forks and non-main forks on
+         primaries and standbys.  If this value is specified without units, it
+         is taken as kilobytes.  The default is 1 megabyte (<literal>1MB</literal>).
+         This parameter can only be set in the
+         <filename>postgresql.conf</filename> file or on the server command
+         line.
+        </para>
+       </listitem>
+      </varlistentry>
      </variablelist>
     </sect2>
 
@@ -7576,6 +7630,7 @@ local0.*    /var/log/postgresql
          <member><literal>checksums</literal></member>
          <member><literal>ioworker</literal></member>
          <member><literal>postmaster</literal></member>
+         <member><literal>relreclaim</literal></member>
          <member><literal>slotsyncworker</literal></member>
          <member><literal>startup</literal></member>
          <member><literal>syslogger</literal></member>

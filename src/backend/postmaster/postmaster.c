@@ -115,6 +115,7 @@
 #include "storage/ipc.h"
 #include "storage/pmsignal.h"
 #include "storage/proc.h"
+#include "storage/relreclaim.h"
 #include "storage/shmem_internal.h"
 #include "tcop/backend_startup.h"
 #include "tcop/tcopprot.h"
@@ -264,10 +265,13 @@ static PMChild *StartupPMChild = NULL,
 		   *WalWriterPMChild = NULL,
 		   *WalReceiverPMChild = NULL,
 		   *WalSummarizerPMChild = NULL,
+		   *RelReclaimPMChild = NULL,
 		   *AutoVacLauncherPMChild = NULL,
 		   *PgArchPMChild = NULL,
 		   *SysLoggerPMChild = NULL,
 		   *SlotSyncWorkerPMChild = NULL;
+
+static time_t last_relreclaim_fatal_time = 0;
 
 /* Startup process's status */
 typedef enum
@@ -2481,6 +2485,26 @@ process_pm_child_exit(void)
 		}
 
 		/*
+		 * Was it the relation reclaimer?  If exit status is zero (normal) or
+		 * one (FATAL exit), ignore it and let the postmaster's main loop
+		 * start a new one if defer_relation_unlink is enabled, just like the
+		 * archiver.  Any other exit condition is treated as a crash.
+		 */
+		if (RelReclaimPMChild && pid == RelReclaimPMChild->pid)
+		{
+			ReleasePostmasterChildSlot(RelReclaimPMChild);
+			RelReclaimPMChild = NULL;
+			if (EXIT_STATUS_0(exitstatus))
+				last_relreclaim_fatal_time = 0;
+			else if (EXIT_STATUS_1(exitstatus))
+				last_relreclaim_fatal_time = time(NULL);
+			else
+				HandleChildCrash(pid, exitstatus,
+								 _("relation reclaimer process"));
+			continue;
+		}
+
+		/*
 		 * Was it the autovacuum launcher?	Normal exit can be ignored; we'll
 		 * start a new one at the next iteration of the postmaster's main
 		 * loop, if necessary.  Any other exit condition is treated as a
@@ -2970,7 +2994,8 @@ PostmasterStateMachine(void)
 								B_WAL_WRITER,
 								B_BG_WRITER,
 								B_SLOTSYNC_WORKER,
-								B_WAL_SUMMARIZER);
+								B_WAL_SUMMARIZER,
+								B_REL_RECLAIMER);
 
 		/* If we're in recovery, also stop startup and walreceiver procs */
 		targetMask = btmask_add(targetMask,
@@ -3189,6 +3214,7 @@ PostmasterStateMachine(void)
 			Assert(StartupPMChild == NULL);
 			Assert(WalReceiverPMChild == NULL);
 			Assert(WalSummarizerPMChild == NULL);
+			Assert(RelReclaimPMChild == NULL);
 			Assert(BgWriterPMChild == NULL);
 			Assert(CheckpointerPMChild == NULL);
 			Assert(WalWriterPMChild == NULL);
@@ -3264,6 +3290,8 @@ PostmasterStateMachine(void)
 		/* remove leftover temporary files after a crash */
 		if (remove_temp_files_after_crash)
 			RemovePgTempFiles();
+		else
+			RelReclaimScanForPendingAtStartup();
 
 		/* allow background workers to immediately restart */
 		ResetBackgroundWorkerCrashTimes();
@@ -3455,6 +3483,21 @@ LaunchMissingBackgroundProcesses(void)
 		(pmState == PM_RUN || pmState == PM_HOT_STANDBY) &&
 		Shutdown <= SmartShutdown)
 		WalSummarizerPMChild = StartChildProcess(B_WAL_SUMMARIZER);
+
+	/*
+	 * If we need to start a relation reclaimer (either because the feature is
+	 * enabled or because pre-restart deferred batches remain on disk), try to
+	 * do that now.
+	 */
+	if ((defer_relation_unlink || RelReclaimHasPendingWork()) &&
+		!IsBinaryUpgrade &&
+		RelReclaimPMChild == NULL &&
+		(last_relreclaim_fatal_time == 0 ||
+		 (time(NULL) - last_relreclaim_fatal_time) >= 10) &&
+		(pmState == PM_RUN || pmState == PM_RECOVERY ||
+		 pmState == PM_HOT_STANDBY || pmState == PM_STARTUP) &&
+		Shutdown <= SmartShutdown)
+		RelReclaimPMChild = StartChildProcess(B_REL_RECLAIMER);
 
 	/* Get other worker processes running, if needed */
 	if (StartWorkerNeeded || HaveCrashedWorker)

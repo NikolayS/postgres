@@ -73,6 +73,7 @@
 #include "storage/lmgr.h"
 #include "storage/lwlock.h"
 #include "storage/procsignal.h"
+#include "storage/relreclaim.h"
 #include "storage/standby.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
@@ -494,6 +495,12 @@ DropTableSpace(DropTableSpaceStmt *stmt)
 	deleteSharedDependencyRecordsFor(TableSpaceRelationId, tablespaceoid, 0);
 
 	/*
+	 * Drain any deferred relation reclamation batches in this tablespace
+	 * before attempting to remove its physical directories.
+	 */
+	RelReclaimDrainTablespace(tablespaceoid, false);
+
+	/*
 	 * Acquire TablespaceCreateLock to ensure that no TablespaceCreateDbspace
 	 * is running concurrently.
 	 */
@@ -526,6 +533,7 @@ DropTableSpace(DropTableSpaceStmt *stmt)
 		 */
 		LWLockRelease(TablespaceCreateLock);
 		WaitForProcSignalBarrier(EmitProcSignalBarrier(PROCSIGNAL_BARRIER_SMGRRELEASE));
+		RelReclaimDrainTablespace(tablespaceoid, false);
 		LWLockAcquire(TablespaceCreateLock, LW_EXCLUSIVE);
 
 		/* And now try again. */
@@ -1554,6 +1562,9 @@ tblspc_redo(XLogReaderState *record)
 
 		/* Close all smgr fds in all backends. */
 		WaitForProcSignalBarrier(EmitProcSignalBarrier(PROCSIGNAL_BARRIER_SMGRRELEASE));
+
+		/* Drain any deferred relation reclamation batches in this tablespace. */
+		RelReclaimDrainTablespace(xlrec->ts_id, true);
 
 		/*
 		 * Update minimum recovery point to cover this WAL record, before

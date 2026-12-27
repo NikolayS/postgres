@@ -70,6 +70,7 @@
 #include "storage/bufmgr.h"
 #include "storage/ipc.h"
 #include "storage/md.h"
+#include "storage/relreclaim.h"
 #include "storage/smgr.h"
 #include "utils/hsearch.h"
 #include "utils/inval.h"
@@ -593,13 +594,23 @@ smgrdounlinkall(SMgrRelation *rels, int nrels, bool isRedo)
 	 * xact.
 	 */
 
-	for (i = 0; i < nrels; i++)
-	{
-		int			which = rels[i]->smgr_which;
+	RelReclaimBatchStart();
 
-		for (forknum = 0; forknum <= MAX_FORKNUM; forknum++)
-			smgrsw[which].smgr_unlink(rlocators[i], forknum, isRedo);
+	PG_TRY();
+	{
+		for (i = 0; i < nrels; i++)
+		{
+			int			which = rels[i]->smgr_which;
+
+			for (forknum = 0; forknum <= MAX_FORKNUM; forknum++)
+				smgrsw[which].smgr_unlink(rlocators[i], forknum, isRedo);
+		}
 	}
+	PG_FINALLY();
+	{
+		RelReclaimBatchFinish();
+	}
+	PG_END_TRY();
 
 	pfree(rlocators);
 

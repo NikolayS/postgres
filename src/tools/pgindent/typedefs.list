@@ -2595,6 +2595,10 @@ RelMapping
 RelOptInfo
 RelOptKind
 RelPathStr
+RelReclaimBatchEntry
+RelReclaimCtlData
+RelReclaimFileStatus
+RelReclaimScanStatus
 RelStatsInfo
 RelSyncCallbackFunction
 RelToCheck

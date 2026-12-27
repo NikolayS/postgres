@@ -97,6 +97,7 @@
 #include "storage/aio.h"
 #include "storage/fd.h"
 #include "storage/ipc.h"
+#include "storage/relreclaim.h"
 #include "utils/guc.h"
 #include "utils/guc_hooks.h"
 #include "utils/resowner.h"
@@ -3398,6 +3399,21 @@ RemovePgTempFilesInDir(const char *tmpdirname, bool missing_ok, bool unlink_all)
 			strcmp(temp_de->d_name, "..") == 0)
 			continue;
 
+		/*
+		 * Leave deferred relation reclaim batch directories intact during
+		 * startup temp-file cleanup so the relation reclaimer drains them
+		 * asynchronously without stalling startup even if
+		 * defer_relation_unlink was disabled before restart.
+		 */
+		if (!unlink_all &&
+			strncmp(temp_de->d_name,
+					PG_RELRECLAIM_DIR_PREFIX,
+					strlen(PG_RELRECLAIM_DIR_PREFIX)) == 0)
+		{
+			RelReclaimNoteStartupWorkFound();
+			continue;
+		}
+
 		snprintf(rm_path, sizeof(rm_path), "%s/%s",
 				 tmpdirname, temp_de->d_name);
 
@@ -3724,6 +3740,16 @@ walkdir(const char *path,
 
 		if (strcmp(de->d_name, ".") == 0 ||
 			strcmp(de->d_name, "..") == 0)
+			continue;
+
+		/*
+		 * Do not fsync detached relation-reclaim batches during crash
+		 * recovery SyncDataDirectory(); their contents are dead segments.
+		 */
+		if (action != unlink_if_exists_fname &&
+			strncmp(de->d_name,
+					PG_RELRECLAIM_DIR_PREFIX,
+					strlen(PG_RELRECLAIM_DIR_PREFIX)) == 0)
 			continue;
 
 		snprintf(subpath, sizeof(subpath), "%s/%s", path, de->d_name);

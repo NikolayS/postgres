@@ -25,6 +25,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 
 #include "access/xlogutils.h"
 #include "commands/tablespace.h"
@@ -37,6 +38,7 @@
 #include "storage/fd.h"
 #include "storage/md.h"
 #include "storage/relfilelocator.h"
+#include "storage/relreclaim.h"
 #include "storage/smgr.h"
 #include "storage/sync.h"
 #include "utils/memutils.h"
@@ -370,6 +372,131 @@ do_truncate(const char *path)
 	return ret;
 }
 
+/*
+ * Truncate (optionally) and unlink a single relation segment file
+ * synchronously.
+ */
+static int
+mdunlink_segment_sync(const char *path, bool do_trunc)
+{
+	int			ret = 0;
+
+	if (do_trunc)
+	{
+		ret = do_truncate(path);
+		if (ret < 0 && errno == ENOENT)
+			return ret;
+	}
+
+	ret = unlink(path);
+	if (ret < 0 && errno != ENOENT)
+	{
+		int			save_errno = errno;
+
+		ereport(WARNING,
+				(errcode_for_file_access(),
+				 errmsg("could not remove file \"%s\": %m", path)));
+		errno = save_errno;
+	}
+
+	return ret;
+}
+
+/*
+ * Try to detach eligible segments of a relation fork into per-tablespace
+ * pgsql_tmp/pgsql_tmpdrop.* batches for asynchronous reclamation by
+ * RelReclaimMain.  Returns true if this function handled the fork (leaving
+ * primary MAIN_FORKNUM segment 0 truncated and tombstoned), or false to let
+ * mdunlinkfork() run the standard synchronous path.
+ */
+static bool
+mdunlinkfork_deferred(RelFileLocatorBackend rlocator, ForkNumber forknum,
+					  bool isRedo, const char *path)
+{
+	struct stat st0;
+	MdPathStr	segpath;
+	BlockNumber segno;
+	BlockNumber max_segno = 0;
+	bool		detach_seg0 = false;
+	int64		min_bytes = (int64) defer_relation_unlink_min_size * 1024;
+
+	/*
+	 * If segment 0 does not exist or cannot be stat'd, fall back to the
+	 * standard path so forget/tombstone handling matches upstream.
+	 */
+	if (lstat(path, &st0) != 0)
+		return false;
+
+	for (segno = 1;; segno++)
+	{
+		struct stat st;
+
+		sprintf(segpath.str, "%s.%u", path, segno);
+		if (lstat(segpath.str, &st) < 0)
+		{
+			if (errno != ENOENT)
+				ereport(WARNING,
+						(errcode_for_file_access(),
+						 errmsg("could not stat file \"%s\": %m",
+								segpath.str)));
+			break;
+		}
+		max_segno = segno;
+	}
+
+	if ((isRedo || forknum != MAIN_FORKNUM) &&
+		(max_segno > 0 || (int64) st0.st_size >= min_bytes))
+		detach_seg0 = true;
+
+	if (max_segno == 0 && !detach_seg0)
+		return false;
+
+	/*
+	 * Detach additional segments high-to-low so a crash mid-drop never leaves
+	 * a gap in segment numbering.  Always register a forget request before
+	 * renaming the segment out of place.
+	 */
+	for (segno = max_segno; segno >= 1; segno--)
+	{
+		struct stat st;
+		int64		seg_size = 0;
+
+		sprintf(segpath.str, "%s.%u", path, segno);
+		if (lstat(segpath.str, &st) == 0)
+			seg_size = (int64) st.st_size;
+
+		register_forget_request(rlocator, forknum, segno);
+
+		if (!RelReclaimDetachSegment(rlocator.locator.spcOid,
+									 segpath.str,
+									 seg_size))
+			(void) mdunlink_segment_sync(segpath.str, true);
+	}
+
+	/* Handle segment 0 last */
+	if (detach_seg0)
+	{
+		register_forget_request(rlocator, forknum, 0);
+		if (!RelReclaimDetachSegment(rlocator.locator.spcOid,
+									 path,
+									 (int64) st0.st_size))
+			(void) mdunlink_segment_sync(path, true);
+	}
+	else
+	{
+		/*
+		 * On primary MAIN_FORKNUM, keep segment 0 as a truncated tombstone
+		 * until next checkpoint to prevent relfilenumber reuse races
+		 * (GetNewRelFileNumber / wal_level = minimal).
+		 */
+		Assert(!isRedo && forknum == MAIN_FORKNUM);
+		(void) do_truncate(path);
+		register_unlink_tombstone(rlocator);
+	}
+
+	return true;
+}
+
 static void
 mdunlinkfork(RelFileLocatorBackend rlocator, ForkNumber forknum, bool isRedo)
 {
@@ -378,6 +505,10 @@ mdunlinkfork(RelFileLocatorBackend rlocator, ForkNumber forknum, bool isRedo)
 	int			save_errno;
 
 	path = relpath(rlocator, forknum);
+
+	if (RelReclaimCanDefer(rlocator, isRedo) &&
+		mdunlinkfork_deferred(rlocator, forknum, isRedo, path.str))
+		return;
 
 	/*
 	 * Truncate and then unlink the first segment, or just register a request

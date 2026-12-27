@@ -123,6 +123,7 @@ InitPostmasterChildSlots(void)
 	pmchild_pools[B_ARCHIVER].size = 1;
 	pmchild_pools[B_BG_WRITER].size = 1;
 	pmchild_pools[B_CHECKPOINTER].size = 1;
+	pmchild_pools[B_REL_RECLAIMER].size = 1;
 	pmchild_pools[B_STARTUP].size = 1;
 	pmchild_pools[B_WAL_RECEIVER].size = 1;
 	pmchild_pools[B_WAL_SUMMARIZER].size = 1;

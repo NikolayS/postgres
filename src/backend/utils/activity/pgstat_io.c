@@ -355,6 +355,7 @@ pgstat_tracks_io_bktype(BackendType bktype)
 		case B_ARCHIVER:
 		case B_IO_WORKER:
 		case B_LOGGER:
+		case B_REL_RECLAIMER:
 			return false;
 
 		case B_DATACHECKSUMSWORKER_LAUNCHER:
