@@ -39,11 +39,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "access/htup_details.h"
 #include "access/xlog.h"
 #include "catalog/catalog.h"
 #include "catalog/pg_tablespace_d.h"
 #include "commands/tablespace.h"
 #include "common/file_utils.h"
+#include "funcapi.h"
 #include "libpq/pqsignal.h"
 #include "miscadmin.h"
 #include "pgstat.h"
@@ -62,6 +64,8 @@
 #include "storage/relreclaim.h"
 #include "storage/shmem.h"
 #include "storage/spin.h"
+#include "utils/builtins.h"
+#include "utils/fmgrprotos.h"
 #include "utils/guc.h"
 #include "utils/hsearch.h"
 #include "utils/injection_point.h"
@@ -2382,4 +2386,77 @@ RelReclaimTryFreeSpace(Oid spcOid)
 	SpinLockRelease(&RelReclaimCtl->mutex);
 
 	return (bytes_after > bytes_before || files_after > files_before);
+}
+
+void
+RelReclaimDrainAll(void)
+{
+	relreclaim_drain_internal(InvalidOid, false);
+}
+
+/*
+ * SQL function: pg_get_relation_reclaim_state()
+ */
+Datum
+pg_get_relation_reclaim_state(PG_FUNCTION_ARGS)
+{
+#define PG_GET_RELRECLAIM_STATE_COLS 10
+	TupleDesc	tupdesc;
+	Datum		values[PG_GET_RELRECLAIM_STATE_COLS] = {0};
+	bool		nulls[PG_GET_RELRECLAIM_STATE_COLS] = {0};
+	RelReclaimCtlData snap;
+
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "return type must be a row type");
+
+	memset(&snap, 0, sizeof(snap));
+	if (RelReclaimCtl != NULL)
+	{
+		SpinLockAcquire(&RelReclaimCtl->mutex);
+		snap.worker_pid = RelReclaimCtl->worker_pid;
+		snap.pending_files = RelReclaimCtl->pending_files;
+		snap.pending_bytes = RelReclaimCtl->pending_bytes;
+		snap.reclaimed_files = RelReclaimCtl->reclaimed_files;
+		snap.reclaimed_bytes = RelReclaimCtl->reclaimed_bytes;
+		snap.batches_enqueued = RelReclaimCtl->batches_enqueued;
+		snap.batches_completed = RelReclaimCtl->batches_completed;
+		snap.trunc_time_us = RelReclaimCtl->trunc_time_us;
+		snap.unlink_time_us = RelReclaimCtl->unlink_time_us;
+		snap.sync_fallback_files = RelReclaimCtl->sync_fallback_files;
+		SpinLockRelease(&RelReclaimCtl->mutex);
+	}
+
+	if (snap.worker_pid != 0)
+		values[0] = Int32GetDatum((int32) snap.worker_pid);
+	else
+		nulls[0] = true;
+
+	values[1] = Int64GetDatum(snap.pending_files);
+	values[2] = Int64GetDatum(snap.pending_bytes);
+	values[3] = Int64GetDatum(snap.reclaimed_files);
+	values[4] = Int64GetDatum(snap.reclaimed_bytes);
+	values[5] = Int64GetDatum(snap.batches_enqueued);
+	values[6] = Int64GetDatum(snap.batches_completed);
+	values[7] = Float8GetDatum((double) snap.trunc_time_us / 1000.0);
+	values[8] = Float8GetDatum((double) snap.unlink_time_us / 1000.0);
+	values[9] = Int64GetDatum(snap.sync_fallback_files);
+
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
+}
+
+/*
+ * SQL function: pg_wait_for_relation_reclamation()
+ */
+Datum
+pg_wait_for_relation_reclamation(PG_FUNCTION_ARGS)
+{
+#ifdef WIN32
+	/*
+	 * Ask all backends to drop dangling smgr descriptors before draining so
+	 * batch rmdir() on Windows does not see STATUS_DELETE_PENDING handles.
+	 */
+	WaitForProcSignalBarrier(EmitProcSignalBarrier(PROCSIGNAL_BARRIER_SMGRRELEASE));
+#endif
+	RelReclaimDrainAll();
+	PG_RETURN_VOID();
 }

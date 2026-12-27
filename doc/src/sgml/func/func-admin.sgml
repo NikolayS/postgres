@@ -1866,6 +1866,74 @@ postgres=# SELECT '0/0'::pg_lsn + pd.segment_number * ps.setting::int + :offset 
    </table>
 
    <para>
+    <xref linkend="functions-admin-relreclaim"/> lists functions used to inspect
+    and coordinate asynchronous relation segment reclamation when
+    <xref linkend="guc-defer-relation-unlink"/> is enabled.  Use of these
+    functions is restricted to superusers by default, but access may be granted
+    to others using <command>GRANT</command>.
+   </para>
+
+   <table id="functions-admin-relreclaim">
+    <title>Relation Reclamation Functions</title>
+    <tgroup cols="1">
+     <thead>
+      <row>
+       <entry role="func_table_entry"><para role="func_signature">
+        Function
+       </para>
+       <para>
+        Description
+       </para></entry>
+      </row>
+     </thead>
+
+     <tbody>
+      <row>
+       <entry id="pg-get-relation-reclaim-state" role="func_table_entry"><para role="func_signature">
+        <indexterm>
+         <primary>pg_get_relation_reclaim_state</primary>
+        </indexterm>
+        <function>pg_get_relation_reclaim_state</function> ()
+        <returnvalue>record</returnvalue>
+        ( <parameter>worker_pid</parameter> <type>integer</type>,
+        <parameter>pending_files</parameter> <type>bigint</type>,
+        <parameter>pending_bytes</parameter> <type>bigint</type>,
+        <parameter>reclaimed_files</parameter> <type>bigint</type>,
+        <parameter>reclaimed_bytes</parameter> <type>bigint</type>,
+        <parameter>batches_enqueued</parameter> <type>bigint</type>,
+        <parameter>batches_completed</parameter> <type>bigint</type>,
+        <parameter>trunc_time_ms</parameter> <type>double precision</type>,
+        <parameter>unlink_time_ms</parameter> <type>double precision</type>,
+        <parameter>sync_fallback_files</parameter> <type>bigint</type> )
+       </para>
+       <para>
+        Returns live shared-memory state from the asynchronous relation
+        reclaimer process, including its PID (or <literal>NULL</literal> when
+        inactive), pending and reclaimed file and byte counts since server
+        start, batch counters, cumulative truncation and unlink times, and
+        synchronous fallback count.
+       </para></entry>
+      </row>
+
+      <row>
+       <entry id="pg-wait-for-relation-reclamation" role="func_table_entry"><para role="func_signature">
+        <indexterm>
+         <primary>pg_wait_for_relation_reclamation</primary>
+        </indexterm>
+        <function>pg_wait_for_relation_reclamation</function> ()
+        <returnvalue>void</returnvalue>
+       </para>
+       <para>
+        Requests an urgent unthrottled drain and waits until all currently
+        published asynchronous relation reclamation batches across all
+        tablespaces have been truncated and unlinked.
+       </para></entry>
+      </row>
+     </tbody>
+    </tgroup>
+   </table>
+
+   <para>
     <xref linkend="functions-admin-collation"/> lists functions used to manage
     collations.
    </para>

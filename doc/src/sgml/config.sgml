@@ -3165,8 +3165,9 @@ include_dir 'conf.d'
          reclaimer process spends actively truncating detached segments,
          sleeping between chunks to limit foreground I/O disturbance.  A value
          of <literal>100</literal> disables pacing.  Urgent drains such as
-         <command>DROP TABLESPACE</command> bypass pacing.  The default is
-         <literal>50</literal>.
+         <command>DROP TABLESPACE</command> or
+         <function>pg_wait_for_relation_reclamation()</function> bypass
+         pacing.  The default is <literal>50</literal>.
          This parameter can only be set in the
          <filename>postgresql.conf</filename> file or on the server command
          line.

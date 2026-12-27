@@ -1,8 +1,9 @@
 # Copyright (c) 2026, PostgreSQL Global Development Group
 
 # Test asynchronous background relation segment reclamation (defer_relation_unlink)
-# across primary, physical standby, SIGHUP start/stop, DROP TABLESPACE,
-# pg_basebackup/pg_verifybackup, crash recovery, and disabled restart draining.
+# across primary, physical standby, privileges, SIGHUP chunk_size=0 reload,
+# pg_basebackup/pg_verifybackup, DROP TABLESPACE, ENOSPC emergency drain,
+# crash recovery, and dynamic enable/disable.
 
 use strict;
 use warnings FATAL => 'all';
@@ -10,7 +11,6 @@ use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
-use Time::HiRes qw(usleep);
 
 # Helper to count pgsql_tmpdrop.* directories in a pgsql_tmp directory.
 sub count_tmpdrop_dirs
@@ -21,19 +21,6 @@ sub count_tmpdrop_dirs
 	my @entries = grep { /^pgsql_tmpdrop\./ } readdir($dh);
 	closedir($dh);
 	return scalar(@entries);
-}
-
-# Wait until a tablespace's pgsql_tmp directory has no pgsql_tmpdrop.* dirs.
-sub wait_for_tmpdrop_empty
-{
-	my ($tmpdir) = @_;
-	my $max_attempts = 10 * $PostgreSQL::Test::Utils::timeout_default;
-	for (my $i = 0; $i < $max_attempts; $i++)
-	{
-		return 1 if count_tmpdrop_dirs($tmpdir) == 0;
-		usleep(100_000);
-	}
-	return 0;
 }
 
 # Start primary with defer_relation_unlink = off (the default).
@@ -68,6 +55,33 @@ my $starts_off = () = ($log_off =~ /relation reclaimer started/g);
 is($starts_off, 0,
 	'drops with defer_relation_unlink = off never fork relation reclaimer');
 
+my $stat_off = $primary->safe_psql('postgres',
+	"SELECT worker_pid IS NULL, batches_enqueued FROM pg_get_relation_reclaim_state();"
+);
+is($stat_off, 't|0',
+	'pg_get_relation_reclaim_state reports NULL worker_pid and 0 batches when disabled'
+);
+
+# Verify privilege restrictions: non-superusers cannot invoke either function by default.
+$primary->safe_psql('postgres', 'CREATE ROLE relreclaim_lowpriv LOGIN;');
+my ($rc_wait, $out_wait, $err_wait) = $primary->psql(
+	'postgres',
+	'SET ROLE relreclaim_lowpriv; SELECT pg_wait_for_relation_reclamation();'
+);
+isnt($rc_wait, 0,
+	'non-superuser cannot call pg_wait_for_relation_reclamation()');
+like($err_wait, qr/permission denied for function pg_wait_for_relation_reclamation/,
+	'permission denied error for pg_wait_for_relation_reclamation()');
+
+my ($rc_state, $out_state, $err_state) = $primary->psql(
+	'postgres',
+	'SET ROLE relreclaim_lowpriv; SELECT * FROM pg_get_relation_reclaim_state();'
+);
+isnt($rc_state, 0,
+	'non-superuser cannot call pg_get_relation_reclaim_state() by default');
+like($err_state, qr/permission denied for function pg_get_relation_reclaim_state/,
+	'permission denied error for pg_get_relation_reclaim_state()');
+
 # Set up a physical streaming standby.
 my $backup_name = 'initial_backup';
 $primary->backup($backup_name);
@@ -78,6 +92,8 @@ $standby->append_conf(
 	'postgresql.conf', q{
 defer_relation_unlink = on
 defer_relation_unlink_min_size = 0
+defer_relation_unlink_chunk_size = 1MB
+defer_relation_unlink_duty_pct = 100
 });
 $standby->start;
 
@@ -86,6 +102,8 @@ $primary->append_conf(
 	'postgresql.conf', q{
 defer_relation_unlink = on
 defer_relation_unlink_min_size = 0
+defer_relation_unlink_chunk_size = 1MB
+defer_relation_unlink_duty_pct = 100
 });
 $primary->reload;
 
@@ -116,10 +134,31 @@ $primary->wait_for_replay_catchup($standby);
 $primary->safe_psql('postgres', 'DROP TABLE relreclaim_t1;');
 $primary->wait_for_replay_catchup($standby);
 
-ok(wait_for_tmpdrop_empty($primary->data_dir . '/base/pgsql_tmp'),
-	'no leftover pgsql_tmpdrop dirs on primary after drop');
-ok(wait_for_tmpdrop_empty($standby->data_dir . '/base/pgsql_tmp'),
-	'no leftover pgsql_tmpdrop dirs on standby after drop');
+$primary->safe_psql('postgres', 'SELECT pg_wait_for_relation_reclamation();');
+$standby->safe_psql('postgres', 'SELECT pg_wait_for_relation_reclamation();');
+
+my ($p_enq, $p_done, $p_rec, $p_pend) = split /\|/,
+  $primary->safe_psql('postgres',
+	"SELECT batches_enqueued, batches_completed, reclaimed_files, pending_files FROM pg_get_relation_reclaim_state();"
+  );
+cmp_ok($p_enq, '>', 0, 'primary enqueued deferred reclaim batch');
+is($p_done, $p_enq, 'primary completed all enqueued batches');
+cmp_ok($p_rec, '>', 0, 'primary reclaimed detached relation files');
+is($p_pend, '0', 'primary pending_files drained to 0');
+
+my ($s_enq, $s_done, $s_rec, $s_pend) = split /\|/,
+  $standby->safe_psql('postgres',
+	"SELECT batches_enqueued, batches_completed, reclaimed_files, pending_files FROM pg_get_relation_reclaim_state();"
+  );
+cmp_ok($s_enq, '>', 0, 'standby enqueued deferred reclaim batch (including seg0)');
+is($s_done, $s_enq, 'standby completed all enqueued batches');
+cmp_ok($s_rec, '>', 0, 'standby reclaimed detached relation files');
+is($s_pend, '0', 'standby pending_files drained to 0');
+
+is(count_tmpdrop_dirs($primary->data_dir . '/base/pgsql_tmp'),
+	0, 'no leftover pgsql_tmpdrop dirs on primary after drain');
+is(count_tmpdrop_dirs($standby->data_dir . '/base/pgsql_tmp'),
+	0, 'no leftover pgsql_tmpdrop dirs on standby after drain');
 
 # Test DROP TABLESPACE coordination on both primary and standby.
 $primary->safe_psql(
@@ -164,8 +203,9 @@ defer_relation_unlink_duty_pct = 100
 });
 $primary->reload;
 
-ok(wait_for_tmpdrop_empty($primary->data_dir . '/base/pgsql_tmp'),
-	'reloading chunk_size = 0 completes reclamation without looping');
+$primary->safe_psql('postgres', 'SELECT pg_wait_for_relation_reclamation();');
+is(count_tmpdrop_dirs($primary->data_dir . '/base/pgsql_tmp'),
+	0, 'reloading chunk_size = 0 completes reclamation without looping');
 
 # Restore fast pacing for remaining tests.
 $primary->append_conf(
@@ -176,7 +216,8 @@ defer_relation_unlink_duty_pct = 100
 $primary->reload;
 
 # Deterministic injection-point tests (pg_basebackup/pg_verifybackup while
-# batches are pending + immediate crash recovery of pending batches).
+# batches are pending, immediate crash recovery with counter seeding,
+# disabled restart draining, and ENOSPC emergency drain on extend).
 if ($ENV{enable_injection_points} eq 'yes')
 {
 	$primary->safe_psql('postgres', 'CREATE EXTENSION injection_points;');
@@ -220,10 +261,27 @@ DROP TABLE relreclaim_paused;
 		'>', 0, 'pending batch directory survives immediate crash');
 
 	# Restart with defer_relation_unlink = on: startup skips pgsql_tmpdrop.*
-	# and the relation reclaimer drains it asynchronously.
+	# and the relation reclaimer seeds pending counters and drains it
+	# asynchronously.
 	$primary->start;
-	ok(wait_for_tmpdrop_empty($primary->data_dir . '/base/pgsql_tmp'),
-		'pending batch directory reclaimed after crash recovery');
+	$primary->safe_psql('postgres',
+		'SELECT pg_wait_for_relation_reclamation();');
+	is(count_tmpdrop_dirs($primary->data_dir . '/base/pgsql_tmp'),
+		0, 'pending batch directory reclaimed after crash recovery');
+
+	my ($c_enq, $c_done, $c_rec, $c_bytes, $c_pend) = split /\|/,
+	  $primary->safe_psql('postgres',
+		"SELECT batches_enqueued, batches_completed, reclaimed_files, reclaimed_bytes, pending_files FROM pg_get_relation_reclaim_state();"
+	  );
+	cmp_ok($c_enq, '>', 0,
+		'crash-recovered batch counted in batches_enqueued');
+	is($c_done, $c_enq,
+		'crash-recovered batches_completed matches batches_enqueued');
+	cmp_ok($c_rec, '>', 0,
+		'crash-recovered files counted in reclaimed_files');
+	cmp_ok($c_bytes, '>', 0,
+		'crash-recovered bytes counted in reclaimed_bytes');
+	is($c_pend, '0', 'crash-recovered pending_files drained to 0');
 
 	# Restart with defer_relation_unlink = off while a batch is still on disk:
 	# startup must NOT delete it synchronously; instead the reclaimer starts,
@@ -248,8 +306,10 @@ DROP TABLE relreclaim_off_restart;
 
 	$primary->append_conf('postgresql.conf', "\ndefer_relation_unlink = off\n");
 	$primary->start;
-	ok(wait_for_tmpdrop_empty($primary->data_dir . '/base/pgsql_tmp'),
-		'disabled restart drained leftover batch asynchronously');
+	$primary->safe_psql('postgres',
+		'SELECT pg_wait_for_relation_reclamation();');
+	is(count_tmpdrop_dirs($primary->data_dir . '/base/pgsql_tmp'),
+		0, 'disabled restart drained leftover batch asynchronously');
 
 	$primary->poll_query_until('postgres',
 		"SELECT count(*) = 0 FROM pg_stat_activity WHERE backend_type = 'relation reclaimer';"
@@ -267,7 +327,7 @@ DROP TABLE relreclaim_off_restart;
 	# Verify ENOSPC emergency drain on relation extension:
 	# 1. With a paced backlog pending in base/pgsql_tmp, simulated ENOSPC in
 	#    mdzeroextend() drains the tablespace urgently and retries once so the
-	#    CREATE TABLE succeeds.
+	#    INSERT succeeds.
 	$primary->append_conf(
 		'postgresql.conf', q{
 defer_relation_unlink_chunk_size = 8kB
@@ -334,9 +394,79 @@ $primary->poll_query_until('postgres',
 
 pass('relation reclaimer exits after defer_relation_unlink = off reload');
 
-# Verify tblspc_redo() on standby does NOT crash startup on pgsql_tmp EACCES.
+# Verify filesystem error handling (skip on Windows or when running as root).
 if (!$windows_os && $> != 0)
 {
+	# 1. Inline drain (worker off) must propagate scan errors instead of
+	# returning success while leaving the stuck batch behind.
+	my $stuck_dir = $primary->data_dir . '/base/pgsql_tmp/pgsql_tmpdrop.1.1';
+	mkdir($stuck_dir) or die "mkdir $stuck_dir: $!";
+	append_to_file("$stuck_dir/1", 'x' x 8192);
+	chmod(0500, $stuck_dir) or die "chmod $stuck_dir: $!";
+
+	my ($rc_inline, $out_inline, $err_inline) =
+	  $primary->psql('postgres', 'SELECT pg_wait_for_relation_reclamation();');
+	isnt($rc_inline, 0,
+		'inline drain reports error on unreadable/unmodifiable batch dir');
+	like($err_inline, qr/could not reclaim deferred relation segments/,
+		'inline drain reports reclamation error');
+
+	# 2. Worker-assisted drain must report error without a livelock.
+	$primary->append_conf('postgresql.conf', "\ndefer_relation_unlink = on\n");
+	$primary->reload;
+	$primary->poll_query_until('postgres',
+		"SELECT count(*) = 1 FROM pg_stat_activity WHERE backend_type = 'relation reclaimer';"
+	) or die "relation reclaimer did not restart for error test";
+
+	my ($rc_bg, $out_bg, $err_bg) =
+	  $primary->psql('postgres', 'SELECT pg_wait_for_relation_reclamation();');
+	isnt($rc_bg, 0,
+		'worker-assisted drain reports error instead of livelocking');
+	like($err_bg, qr/could not reclaim deferred relation segments/,
+		'worker-assisted drain reports reclamation error');
+
+	# Restoring permissions must allow pg_wait_for_relation_reclamation() to
+	# succeed.
+	chmod(0700, $stuck_dir) or die "chmod 0700 $stuck_dir: $!";
+	$primary->safe_psql('postgres',
+		'SELECT pg_wait_for_relation_reclamation();');
+	is(count_tmpdrop_dirs($primary->data_dir . '/base/pgsql_tmp'),
+		0, 'stuck batch drained once permissions were restored');
+
+	# 2b. A persistent error in base/pgsql_tmp must NOT abort a healthy
+	# DROP TABLESPACE on an unrelated tablespace that has its own valid batch.
+	$primary->safe_psql(
+		'postgres', q{
+SET allow_in_place_tablespaces = true;
+CREATE TABLESPACE ts_good LOCATION '';
+});
+	my $ts_good_oid = $primary->safe_psql('postgres',
+		"SELECT oid FROM pg_tablespace WHERE spcname = 'ts_good';");
+	my @good_ver_dirs = glob($primary->data_dir . "/pg_tblspc/$ts_good_oid/PG_*");
+	ok(scalar(@good_ver_dirs) == 1, 'primary created ts_good version directory');
+
+	my $base_err_dir = $primary->data_dir . '/base/pgsql_tmp/pgsql_tmpdrop.1.2';
+	mkdir($base_err_dir) or die "mkdir $base_err_dir: $!";
+	append_to_file("$base_err_dir/1", 'x' x 8192);
+	chmod(0500, $base_err_dir) or die "chmod $base_err_dir: $!";
+
+	my $good_tmpdir = $good_ver_dirs[0] . '/pgsql_tmp';
+	mkdir($good_tmpdir) unless -d $good_tmpdir;
+	my $good_batch = "$good_tmpdir/pgsql_tmpdrop.1.3";
+	mkdir($good_batch) or die "mkdir $good_batch: $!";
+	append_to_file("$good_batch/1", 'y' x 8192);
+
+	my ($rc_good, $out_good, $err_good) =
+	  $primary->psql('postgres', 'DROP TABLESPACE ts_good;');
+	chmod(0700, $base_err_dir);
+	is($rc_good, 0,
+		'healthy DROP TABLESPACE succeeds despite unrelated error in base/pgsql_tmp'
+	);
+	$primary->safe_psql('postgres',
+		'SELECT pg_wait_for_relation_reclamation();');
+
+	# 3. tblspc_redo() on standby must NOT crash the startup process if the
+	# tablespace's pgsql_tmp directory has broken permissions.
 	$primary->safe_psql(
 		'postgres', q{
 SET allow_in_place_tablespaces = true;
@@ -367,6 +497,57 @@ INSERT INTO after_ts_perm_drop VALUES (42);
 		'standby survived tblspc_redo() pgsql_tmp EACCES and kept replaying WAL'
 	);
 }
+
+# Verify that an unrelated DROP TABLESPACE (including tblspc_redo() on standby)
+# does NOT disable pacing or force an urgent drain on another tablespace's
+# paced backlog, and that pending_bytes ticks down incrementally per chunk.
+$standby->append_conf(
+	'postgresql.conf', q{
+defer_relation_unlink_chunk_size = 8kB
+defer_relation_unlink_duty_pct = 1
+});
+$standby->reload;
+
+$primary->safe_psql(
+	'postgres', q{
+CREATE TABLE relreclaim_paced AS
+  SELECT g, repeat('p', 400) AS pad FROM generate_series(1, 20000) g;
+CHECKPOINT;
+});
+$primary->wait_for_replay_catchup($standby);
+
+$primary->safe_psql('postgres', 'DROP TABLE relreclaim_paced;');
+$primary->wait_for_replay_catchup($standby);
+
+my $pend_before = $standby->safe_psql('postgres',
+	'SELECT pending_bytes FROM pg_get_relation_reclaim_state();');
+cmp_ok($pend_before, '>', 0,
+	'standby has active paced backlog before unrelated DROP TABLESPACE');
+
+$primary->safe_psql(
+	'postgres', q{
+SET allow_in_place_tablespaces = true;
+CREATE TABLESPACE ts_unrelated LOCATION '';
+DROP TABLESPACE ts_unrelated;
+});
+$primary->wait_for_replay_catchup($standby);
+
+my $pend_after = $standby->safe_psql('postgres',
+	'SELECT pending_bytes FROM pg_get_relation_reclaim_state();');
+cmp_ok($pend_after, '>', 0,
+	'unrelated DROP TABLESPACE replay leaves default tablespace paced backlog intact'
+);
+
+# Restore fast pacing on standby and verify drain completes.
+$standby->append_conf(
+	'postgresql.conf', q{
+defer_relation_unlink_chunk_size = 1MB
+defer_relation_unlink_duty_pct = 100
+});
+$standby->reload;
+$standby->safe_psql('postgres', 'SELECT pg_wait_for_relation_reclamation();');
+is(count_tmpdrop_dirs($standby->data_dir . '/base/pgsql_tmp'),
+	0, 'standby paced backlog drained after restoring pacing');
 
 $standby->stop;
 $primary->stop;

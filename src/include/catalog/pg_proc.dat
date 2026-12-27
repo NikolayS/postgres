@@ -12792,4 +12792,17 @@
   proname => 'hashoid8extended', prorettype => 'int8',
   proargtypes => 'oid8 int8', prosrc => 'hashoid8extended' },
 
+# Deferred relation reclamation observability and synchronization
+{ oid => '9630', descr => 'background relation reclaimer state',
+  proname => 'pg_get_relation_reclaim_state', provolatile => 'v', proparallel => 'r',
+  prorettype => 'record', proargtypes => '',
+  proallargtypes => '{int4,int8,int8,int8,int8,int8,int8,float8,float8,int8}',
+  proargmodes => '{o,o,o,o,o,o,o,o,o,o}',
+  proargnames => '{worker_pid,pending_files,pending_bytes,reclaimed_files,reclaimed_bytes,batches_enqueued,batches_completed,trunc_time_ms,unlink_time_ms,sync_fallback_files}',
+  prosrc => 'pg_get_relation_reclaim_state', proacl => '{POSTGRES=X}' },
+{ oid => '9631', descr => 'wait for background relation reclaimer to drain all pending batches',
+  proname => 'pg_wait_for_relation_reclamation', provolatile => 'v', proparallel => 'u',
+  prorettype => 'void', proargtypes => '',
+  prosrc => 'pg_wait_for_relation_reclamation', proacl => '{POSTGRES=X}' },
+
 ]
