@@ -48,10 +48,11 @@ extern bool RelReclaimDetachSegment(Oid spcOid, const char *src_path,
 extern void RelReclaimBatchFinish(void);
 extern void RelReclaimNoteSyncFallback(void);
 
-/* Coordination API for startup and DROP TABLESPACE */
+/* Coordination API for startup, DROP TABLESPACE, and ENOSPC recovery */
 extern void RelReclaimNoteStartupWorkFound(void);
 extern void RelReclaimScanForPendingAtStartup(void);
 extern bool RelReclaimHasPendingWork(void);
 extern void RelReclaimDrainTablespace(Oid spcOid, bool isRedo);
+extern bool RelReclaimTryFreeSpace(Oid spcOid);
 
 #endif							/* RELRECLAIM_H */

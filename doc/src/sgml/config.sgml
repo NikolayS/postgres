@@ -3098,6 +3098,9 @@ include_dir 'conf.d'
          parameter is disabled in configuration and the server is restarted
          while detached batches remain on disk, the relation reclaimer still
          starts to drain those batches asynchronously and exits once empty.
+         If relation extension encounters <literal>ENOSPC</literal> while
+         detached batches remain pending in that tablespace, PostgreSQL
+         drains that tablespace immediately and retries once.
          The default is
          <literal>off</literal>.  This parameter can only be set in the
          <filename>postgresql.conf</filename> file or on the server command

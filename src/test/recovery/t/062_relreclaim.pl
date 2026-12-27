@@ -256,12 +256,72 @@ DROP TABLE relreclaim_off_restart;
 	) or die "relation reclaimer did not exit after draining leftover batch while disabled";
 	pass('relation reclaimer exits after draining leftover batch on disabled restart');
 
-	# Re-enable so the final SIGHUP disable test below exercises reload-off.
+	# Re-enable so the ENOSPC recovery and SIGHUP disable tests run with the
+	# reclaimer active.
 	$primary->append_conf('postgresql.conf', "\ndefer_relation_unlink = on\n");
 	$primary->reload;
 	$primary->poll_query_until('postgres',
 		"SELECT count(*) = 1 FROM pg_stat_activity WHERE backend_type = 'relation reclaimer';"
 	) or die "relation reclaimer did not relaunch on reload-on";
+
+	# Verify ENOSPC emergency drain on relation extension:
+	# 1. With a paced backlog pending in base/pgsql_tmp, simulated ENOSPC in
+	#    mdzeroextend() drains the tablespace urgently and retries once so the
+	#    CREATE TABLE succeeds.
+	$primary->append_conf(
+		'postgresql.conf', q{
+defer_relation_unlink_chunk_size = 8kB
+defer_relation_unlink_duty_pct = 1
+});
+	$primary->reload;
+
+	$primary->safe_psql('postgres',
+		'CREATE TABLE relreclaim_enospc_ok (id int, pad text);'
+		  . 'CREATE TABLE relreclaim_enospc_fail (id int, pad text);');
+
+	my $enospc_batch =
+	  $primary->data_dir . '/base/pgsql_tmp/pgsql_tmpdrop.1.99';
+	mkdir($enospc_batch) or die "mkdir $enospc_batch: $!";
+	open(my $efh, '>', "$enospc_batch/1")
+	  or die "open $enospc_batch/1: $!";
+	binmode($efh);
+	print $efh ('e' x (1024 * 1024)) for 1 .. 32;
+	close($efh) or die "close $enospc_batch/1: $!";
+
+	$primary->safe_psql('postgres',
+		"SELECT injection_points_attach('relreclaim-mdzeroextend-enospc', 'notice');"
+	);
+	my ($rc_enospc_ok, $out_enospc_ok, $err_enospc_ok) = $primary->psql(
+		'postgres',
+		"INSERT INTO relreclaim_enospc_ok VALUES (1, 'ok');"
+	);
+	is($rc_enospc_ok, 0,
+		'relation extension recovers from ENOSPC after urgent deferred reclamation'
+	);
+	is(count_tmpdrop_dirs($primary->data_dir . '/base/pgsql_tmp'),
+		0, 'ENOSPC emergency drain emptied pending batch in default tablespace'
+	);
+
+	# 2. With no pending batches left, simulated ENOSPC must propagate the
+	#    genuine disk-full error rather than masking it.
+	my ($rc_enospc_fail, $out_enospc_fail, $err_enospc_fail) = $primary->psql(
+		'postgres',
+		"INSERT INTO relreclaim_enospc_fail VALUES (1, 'fail');"
+	);
+	$primary->safe_psql('postgres',
+		"SELECT injection_points_detach('relreclaim-mdzeroextend-enospc');"
+	);
+	isnt($rc_enospc_fail, 0,
+		'relation extension fails on ENOSPC when no deferred batches exist');
+	like($err_enospc_fail, qr/could not extend file/,
+		'genuine ENOSPC error propagates when nothing could be reclaimed');
+
+	$primary->append_conf(
+		'postgresql.conf', q{
+defer_relation_unlink_chunk_size = 1MB
+defer_relation_unlink_duty_pct = 100
+});
+	$primary->reload;
 }
 
 # Disable defer_relation_unlink dynamically via SIGHUP: worker should exit.

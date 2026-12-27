@@ -2350,3 +2350,36 @@ RelReclaimDrainTablespace(Oid spcOid, bool isRedo)
 {
 	relreclaim_drain_internal(spcOid, isRedo);
 }
+
+/*
+ * Best-effort emergency drain called when relation extension hits ENOSPC.
+ * Returns true if deferred relation bytes or files were reclaimed in spcOid
+ * (so the caller should retry once), or false if nothing was pending or
+ * draining is unsafe in the current execution context.
+ */
+bool
+RelReclaimTryFreeSpace(Oid spcOid)
+{
+	int64		bytes_before;
+	int64		files_before;
+	int64		bytes_after;
+	int64		files_after;
+
+	if (RelReclaimCtl == NULL || CritSectionCount > 0 ||
+		(!defer_relation_unlink && !RelReclaimHasPendingWork()))
+		return false;
+
+	SpinLockAcquire(&RelReclaimCtl->mutex);
+	bytes_before = RelReclaimCtl->reclaimed_bytes;
+	files_before = RelReclaimCtl->reclaimed_files;
+	SpinLockRelease(&RelReclaimCtl->mutex);
+
+	relreclaim_drain_internal(spcOid, true);
+
+	SpinLockAcquire(&RelReclaimCtl->mutex);
+	bytes_after = RelReclaimCtl->reclaimed_bytes;
+	files_after = RelReclaimCtl->reclaimed_files;
+	SpinLockRelease(&RelReclaimCtl->mutex);
+
+	return (bytes_after > bytes_before || files_after > files_before);
+}
