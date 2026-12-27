@@ -3129,6 +3129,47 @@ include_dir 'conf.d'
         </para>
        </listitem>
       </varlistentry>
+
+      <varlistentry id="guc-defer-relation-unlink-chunk-size" xreflabel="defer_relation_unlink_chunk_size">
+       <term><varname>defer_relation_unlink_chunk_size</varname> (<type>integer</type>)
+       <indexterm>
+        <primary><varname>defer_relation_unlink_chunk_size</varname> configuration parameter</primary>
+       </indexterm>
+       </term>
+       <listitem>
+        <para>
+         Sets the chunk size used for incremental tail truncation when the
+         relation reclaimer process reclaims detached segments.  Setting this
+         to <literal>0</literal> truncates each segment in a single call.
+         If this value is specified without units, it is taken as kilobytes.
+         The default is 64 megabytes (<literal>64MB</literal>).
+         This parameter can only be set in the
+         <filename>postgresql.conf</filename> file or on the server command
+         line.
+        </para>
+       </listitem>
+      </varlistentry>
+
+      <varlistentry id="guc-defer-relation-unlink-duty-pct" xreflabel="defer_relation_unlink_duty_pct">
+       <term><varname>defer_relation_unlink_duty_pct</varname> (<type>integer</type>)
+       <indexterm>
+        <primary><varname>defer_relation_unlink_duty_pct</varname> configuration parameter</primary>
+       </indexterm>
+       </term>
+       <listitem>
+        <para>
+         Sets the target percentage of elapsed time that the relation
+         reclaimer process spends actively truncating detached segments,
+         sleeping between chunks to limit foreground I/O disturbance.  A value
+         of <literal>100</literal> disables pacing.  Urgent drains such as
+         <command>DROP TABLESPACE</command> bypass pacing.  The default is
+         <literal>50</literal>.
+         This parameter can only be set in the
+         <filename>postgresql.conf</filename> file or on the server command
+         line.
+        </para>
+       </listitem>
+      </varlistentry>
      </variablelist>
     </sect2>
 

@@ -137,6 +137,44 @@ DROP TABLESPACE ts_reclaim;
 $primary->wait_for_replay_catchup($standby);
 pass('DROP TABLESPACE drained deferred batches on primary and standby');
 
+# Regression test: reloading defer_relation_unlink_chunk_size = 0 mid-reclaim
+# must finish truncating to 0 rather than looping forever.
+$primary->append_conf(
+	'postgresql.conf', q{
+defer_relation_unlink_chunk_size = 64kB
+defer_relation_unlink_duty_pct = 5
+});
+$primary->reload;
+
+$primary->safe_psql(
+	'postgres', q{
+CREATE TABLE relreclaim_chunk (id int, pad text);
+INSERT INTO relreclaim_chunk
+  SELECT g, repeat('c', 500) FROM generate_series(1, 6000) g;
+CREATE INDEX relreclaim_chunk_idx ON relreclaim_chunk (id);
+VACUUM relreclaim_chunk;
+CHECKPOINT;
+DROP TABLE relreclaim_chunk;
+});
+
+$primary->append_conf(
+	'postgresql.conf', q{
+defer_relation_unlink_chunk_size = 0
+defer_relation_unlink_duty_pct = 100
+});
+$primary->reload;
+
+ok(wait_for_tmpdrop_empty($primary->data_dir . '/base/pgsql_tmp'),
+	'reloading chunk_size = 0 completes reclamation without looping');
+
+# Restore fast pacing for remaining tests.
+$primary->append_conf(
+	'postgresql.conf', q{
+defer_relation_unlink_chunk_size = 1MB
+defer_relation_unlink_duty_pct = 100
+});
+$primary->reload;
+
 # Deterministic injection-point tests (pg_basebackup/pg_verifybackup while
 # batches are pending + immediate crash recovery of pending batches).
 if ($ENV{enable_injection_points} eq 'yes')

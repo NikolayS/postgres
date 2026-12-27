@@ -229,6 +229,8 @@
 #io_worker_launch_interval = 100ms
 #defer_relation_unlink = off
 #defer_relation_unlink_min_size = 1MB
+#defer_relation_unlink_chunk_size = 64MB
+#defer_relation_unlink_duty_pct = 50
 
 # - Worker Processes -
 

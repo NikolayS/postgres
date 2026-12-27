@@ -30,6 +30,8 @@
 /* GUCs */
 extern PGDLLIMPORT bool defer_relation_unlink;
 extern PGDLLIMPORT int defer_relation_unlink_min_size;
+extern PGDLLIMPORT int defer_relation_unlink_chunk_size;
+extern PGDLLIMPORT int defer_relation_unlink_duty_pct;
 
 /* ShmemCallbacks declared via storage/subsystems.h */
 extern const ShmemCallbacks RelReclaimShmemCallbacks;

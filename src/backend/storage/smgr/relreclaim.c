@@ -21,8 +21,9 @@
  * RelReclaimMain runs on both primaries and physical standbys whenever
  * defer_relation_unlink is enabled, without consuming a max_worker_processes
  * slot.  For each detached segment file it preserves PostgreSQL's
- * truncate-before-unlink invariant (bug #16663) so open file descriptors in
- * other backends cannot pin disk space.
+ * truncate-before-unlink invariant (bug #16663) with optional chunked tail
+ * truncation and duty-cycle pacing so background space reclamation does not
+ * disturb foreground I/O.
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
@@ -72,6 +73,8 @@
 /* GUCs */
 bool		defer_relation_unlink = false;
 int			defer_relation_unlink_min_size = 1024;	/* kB (1MB) */
+int			defer_relation_unlink_chunk_size = 65536;	/* kB (64MB) */
+int			defer_relation_unlink_duty_pct = 50;
 
 /* Tri-state result for directory/tablespace scans */
 typedef enum RelReclaimScanStatus
@@ -888,7 +891,6 @@ relreclaim_reclaim_file(const char *path, Oid cur_spc_oid, bool urgent,
 {
 	struct stat st;
 	int64		cur_size = 0;
-	int64		trunc_us = 0;
 	int64		unlink_us = 0;
 	instr_time	t0,
 				t1;
@@ -907,59 +909,116 @@ relreclaim_reclaim_file(const char *path, Oid cur_spc_oid, bool urgent,
 
 	cur_size = (int64) st.st_size;
 
-	if (AmRelReclaimerProcess())
-	{
-		if (ShutdownRequestPending)
-			return RELRECLAIM_FILE_INTERRUPTED;
-		relreclaim_process_interrupts();
-		if (!urgent && !relreclaim_is_urgent(cur_spc_oid) &&
-			relreclaim_other_spc_urgent(cur_spc_oid))
-			return RELRECLAIM_FILE_INTERRUPTED;
-	}
-	else
-	{
-		relreclaim_check_interrupts();
-	}
-
 	/*
-	 * Always truncate to 0 before unlink so any backend still holding an open
-	 * file descriptor cannot pin disk space (bug #16663), even if
-	 * preallocated unwritten extents exist.
+	 * Always truncate to 0 at least once before unlink so any backend still
+	 * holding an open file descriptor cannot pin disk space (bug #16663),
+	 * even if preallocated unwritten extents exist.  Urgency disables chunk
+	 * and duty-cycle pacing for the requested tablespace, but never skips
+	 * shutdown/barrier/cancel checks, and an unrelated tablespace drain
+	 * preempts between chunks rather than unpacing this tablespace.
 	 */
-	INSTR_TIME_SET_CURRENT(t0);
-	pgstat_report_wait_start(WAIT_EVENT_DATA_FILE_TRUNCATE);
-	ret = pg_truncate(path, 0);
-	pgstat_report_wait_end();
-	INSTR_TIME_SET_CURRENT(t1);
-	INSTR_TIME_SUBTRACT(t1, t0);
-	trunc_us = (int64) INSTR_TIME_GET_MICROSEC(t1);
-
-	if (ret < 0)
+	do
 	{
-		if (errno == ENOENT)
-			return RELRECLAIM_FILE_GONE;
-		ereport(WARNING,
-				(errcode_for_file_access(),
-				 errmsg("could not truncate detached file \"%s\": %m",
-						path)));
-		return RELRECLAIM_FILE_ERROR;
-	}
+		int64		chunk_bytes;
+		int64		target;
+		int64		truncated;
+		int64		step_us;
 
-	if (count_stats && RelReclaimCtl != NULL &&
-		(cur_size > 0 || trunc_us > 0))
-	{
-		SpinLockAcquire(&RelReclaimCtl->mutex);
-		if (cur_size > 0)
+		if (AmRelReclaimerProcess())
 		{
-			RelReclaimCtl->reclaimed_bytes += cur_size;
-			if (RelReclaimCtl->pending_bytes >= cur_size)
-				RelReclaimCtl->pending_bytes -= cur_size;
-			else
-				RelReclaimCtl->pending_bytes = 0;
+			if (ShutdownRequestPending)
+				return RELRECLAIM_FILE_INTERRUPTED;
+			relreclaim_process_interrupts();
+			if (!urgent)
+			{
+				if (relreclaim_is_urgent(cur_spc_oid))
+					urgent = true;
+				else if (relreclaim_other_spc_urgent(cur_spc_oid))
+					return RELRECLAIM_FILE_INTERRUPTED;
+			}
 		}
-		RelReclaimCtl->trunc_time_us += trunc_us;
-		SpinLockRelease(&RelReclaimCtl->mutex);
-	}
+		else
+		{
+			relreclaim_check_interrupts();
+		}
+
+		chunk_bytes = (int64) defer_relation_unlink_chunk_size * 1024;
+		if (urgent || chunk_bytes <= 0 || cur_size <= chunk_bytes)
+			target = 0;
+		else
+			target = cur_size - chunk_bytes;
+
+		INSTR_TIME_SET_CURRENT(t0);
+		pgstat_report_wait_start(WAIT_EVENT_DATA_FILE_TRUNCATE);
+		ret = pg_truncate(path, (pgoff_t) target);
+		pgstat_report_wait_end();
+		INSTR_TIME_SET_CURRENT(t1);
+		INSTR_TIME_SUBTRACT(t1, t0);
+		step_us = (int64) INSTR_TIME_GET_MICROSEC(t1);
+
+		if (ret < 0)
+		{
+			if (errno == ENOENT)
+				return RELRECLAIM_FILE_GONE;
+			ereport(WARNING,
+					(errcode_for_file_access(),
+					 errmsg("could not truncate detached file \"%s\": %m",
+							path)));
+			return RELRECLAIM_FILE_ERROR;
+		}
+
+		truncated = cur_size - target;
+		cur_size = target;
+
+		/*
+		 * Update byte counters incrementally after each chunk so live
+		 * progress stays accurate and mid-file preemption never double-counts
+		 * already-truncated bytes.
+		 */
+		if (count_stats && RelReclaimCtl != NULL &&
+			(truncated > 0 || step_us > 0))
+		{
+			SpinLockAcquire(&RelReclaimCtl->mutex);
+			if (truncated > 0)
+			{
+				RelReclaimCtl->reclaimed_bytes += truncated;
+				if (RelReclaimCtl->pending_bytes >= truncated)
+					RelReclaimCtl->pending_bytes -= truncated;
+				else
+					RelReclaimCtl->pending_bytes = 0;
+			}
+			RelReclaimCtl->trunc_time_us += step_us;
+			SpinLockRelease(&RelReclaimCtl->mutex);
+		}
+
+		if (!urgent && defer_relation_unlink_duty_pct < 100 &&
+			AmRelReclaimerProcess())
+		{
+			int			duty = defer_relation_unlink_duty_pct;
+			long		sleep_ms;
+
+			if (duty < 1)
+				duty = 1;
+			sleep_ms = (long) ((step_us * (100 - duty)) / (duty * 1000L));
+			if (cur_size > 0 && sleep_ms < 1)
+				sleep_ms = 1;
+			if (sleep_ms > 500)
+				sleep_ms = 500;
+
+			if (sleep_ms >= 1)
+			{
+				ResetLatch(MyLatch);
+				if (ShutdownRequestPending ||
+					relreclaim_is_urgent(cur_spc_oid) ||
+					relreclaim_other_spc_urgent(cur_spc_oid))
+					continue;
+				(void) WaitLatch(MyLatch,
+								 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+								 sleep_ms,
+								 WAIT_EVENT_REL_RECLAIMER_MAIN);
+			}
+		}
+	} while (cur_size > 0);
 
 	INSTR_TIME_SET_CURRENT(t0);
 	ret = unlink(path);
