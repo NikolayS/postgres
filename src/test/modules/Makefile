@@ -47,6 +47,7 @@ SUBDIRS = \
 		  test_radixtree \
 		  test_rbtree \
 		  test_regex \
+		  test_relreclaim \
 		  test_resowner \
 		  test_rls_hooks \
 		  test_saslprep \
