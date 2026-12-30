@@ -543,11 +543,12 @@ $(MKDIR_P) '$(CURDIR)'/tmp_check/pytest && \
 cd $(srcdir) && \
    TESTLOGDIR='$(CURDIR)/tmp_check/log' \
    TESTDATADIR='$(CURDIR)/tmp_check/pytest' \
+   PYTHONDONTWRITEBYTECODE=1 \
    PYTHONPATH='$(abs_top_srcdir)/src/test/pytest:$$PYTHONPATH' \
    PATH="$(bindir):$(CURDIR):$$PATH" \
    top_builddir='$(CURDIR)/$(top_builddir)' \
    PG_REGRESS='$(CURDIR)/$(top_builddir)/src/test/regress/pg_regress' \
-   $(preload_asan) $(PYTEST) -c '$(abs_top_srcdir)/pyproject.toml' --verbose -ra ./pyt/
+   $(preload_asan) $(PYTEST) -c '$(abs_top_srcdir)/pyproject.toml' --verbose -ra -p no:cacheprovider ./pyt/
 endef
 else # PGXS case
 # pyproject.toml and src/test/pytest are installed into the pgxs directory, in
@@ -564,10 +565,11 @@ $(MKDIR_P) '$(CURDIR)'/tmp_check/pytest && \
 cd $(srcdir) && \
    TESTLOGDIR='$(CURDIR)/tmp_check/log' \
    TESTDATADIR='$(CURDIR)/tmp_check/pytest' \
+   PYTHONDONTWRITEBYTECODE=1 \
    PYTHONPATH='$(top_builddir)/src/test/pytest:$$PYTHONPATH' \
    PATH="$(bindir):$(CURDIR):$$PATH" \
    PG_REGRESS='$(top_builddir)/src/test/regress/pg_regress' \
-   $(preload_asan) $(PYTEST) -c '$(top_builddir)/pyproject.toml' --rootdir=. --verbose -ra ./pyt/
+   $(preload_asan) $(PYTEST) -c '$(top_builddir)/pyproject.toml' --rootdir=. --verbose -ra -p no:cacheprovider ./pyt/
 endef
 endif # PGXS
 
@@ -578,11 +580,12 @@ $(MKDIR_P) '$(CURDIR)'/tmp_check/pytest && \
 cd $(srcdir) && \
    TESTLOGDIR='$(CURDIR)/tmp_check/log' \
    TESTDATADIR='$(CURDIR)/tmp_check/pytest' \
+   PYTHONDONTWRITEBYTECODE=1 \
    PYTHONPATH='$(abs_top_srcdir)/src/test/pytest:$$PYTHONPATH' \
    $(with_temp_install) \
    top_builddir='$(CURDIR)/$(top_builddir)' \
    PG_REGRESS='$(CURDIR)/$(top_builddir)/src/test/regress/pg_regress' \
-   $(preload_asan) $(PYTEST) -c '$(abs_top_srcdir)/pyproject.toml' --verbose -ra ./pyt/
+   $(preload_asan) $(PYTEST) -c '$(abs_top_srcdir)/pyproject.toml' --verbose -ra -p no:cacheprovider ./pyt/
 endef
 
 else

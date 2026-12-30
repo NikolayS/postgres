@@ -4223,6 +4223,9 @@ foreach test_dir : tests
         '--verbose',
         '-p', 'pgtap',  # enable our test reporter plugin
         '-ra',  # show skipped and xfailed tests too
+        # pytest's cache lives in the rootdir, i.e. the source tree, which
+        # an out-of-tree build must not write to (and may not be able to).
+        '-p', 'no:cacheprovider',
       ]
 
       # Add temporary install, the build directory for non-installed binaries and
@@ -4232,6 +4235,8 @@ foreach test_dir : tests
       temp_install_datadir = '@0@@1@'.format(test_install_destdir, dir_prefix / dir_data)
       env.set('share_contrib_dir', temp_install_datadir / 'contrib')
       env.prepend('PYTHONPATH', pytest_env['PYTHONPATH'])
+      # Likewise, don't leave __pycache__ directories in the source tree.
+      env.set('PYTHONDONTWRITEBYTECODE', '1')
 
       foreach name, value : t.get('env', {})
         env.set(name, value)
