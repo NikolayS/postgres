@@ -34,7 +34,12 @@ from ._bindings import (
     _PGconn,
     _PGresult,
 )
-from ._conversions import _build_params, _convert_pg_value, simplify_query_results
+from ._conversions import (
+    _build_params,
+    _convert_pg_value,
+    _encode_text,
+    simplify_query_results,
+)
 from .errors import (
     LibpqError,
     PostgresDebug,
@@ -536,7 +541,14 @@ class PGconn(contextlib.AbstractContextManager):
         self._check_client_encoding()
         nparams, types, values = _build_params(params)
         res = self._lib.PQexecParams(
-            self._handle, query.encode(), nparams, types, values, None, None, 0
+            self._handle,
+            _encode_text(query, "query"),
+            nparams,
+            types,
+            values,
+            None,
+            None,
+            0,
         )
         with PGresult(self._lib, res) as result:
             return self._result_or_raise(result, simplify_result=simplify_result)
@@ -849,7 +861,7 @@ class PGconn(contextlib.AbstractContextManager):
         __tracebackhide__ = True  # Don't show in pytest stack traces
         self._check_pending()
         self._check_client_encoding()
-        raw = s.encode()
+        raw = _encode_text(s, "string to escape")
         ptr = func(self._handle, raw, len(raw))
         if not ptr:
             raise LibpqError(self._lib.PQerrorMessage(self._handle).decode())
@@ -874,7 +886,9 @@ class PGconn(contextlib.AbstractContextManager):
             self._prepared_seq += 1
             name = f"__p{self._prepared_seq}"
         self._check_client_encoding()
-        res = self._lib.PQprepare(self._handle, name.encode(), query.encode(), 0, None)
+        res = self._lib.PQprepare(
+            self._handle, name.encode(), _encode_text(query, "query"), 0, None
+        )
         with PGresult(self._lib, res) as result:
             self._result_or_raise(result)
         return PreparedStatement(self, name)

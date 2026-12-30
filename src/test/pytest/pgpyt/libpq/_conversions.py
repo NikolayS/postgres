@@ -270,6 +270,15 @@ def _build_params(params: tuple[Any, ...]) -> tuple[int, Any, Any]:
         elif isinstance(p, (bytes, bytearray, memoryview)):
             values[i] = b"\\x" + bytes(p).hex().encode()
         else:
-            values[i] = str(p).encode()
+            values[i] = _encode_text(str(p), f"parameter ${i + 1}")
         types[i] = _param_oid(p)
     return len(params), types, values
+
+
+def _encode_text(text: str, what: str) -> bytes:
+    """Encode ``text`` for a libpq function that takes a NUL-terminated
+    string. Such a function would silently use only the part before a NUL
+    byte, so refuse text that contains one."""
+    if "\0" in text:
+        raise ValueError(f"{what} contains a NUL byte, which libpq can't send")
+    return text.encode()

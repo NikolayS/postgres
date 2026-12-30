@@ -170,6 +170,26 @@ def test_param_conversion(pg, query, param, expected):
     assert pg.sql(query, param) == expected
 
 
+def test_nul_byte_is_rejected(pg):
+    """libpq takes NUL-terminated strings, so it would silently send only
+    the part before a NUL byte. That must not go unnoticed."""
+    with pytest.raises(ValueError, match="query contains a NUL byte"):
+        pg.sql("SELECT 1 \0 + 'this part would never reach the server'")
+    with pytest.raises(ValueError, match=r"parameter \$2 contains a NUL byte"):
+        pg.sql("SELECT $1::text, $2::text", "a", "b\0c")
+    with pytest.raises(ValueError, match="query contains a NUL byte"):
+        pg.prepare("SELECT 1 \0")
+    with pg.prepare("SELECT $1::text") as stmt:
+        with pytest.raises(ValueError, match=r"parameter \$1 contains a NUL byte"):
+            stmt.exec("a\0b")
+    with pytest.raises(ValueError, match="string to escape contains a NUL byte"):
+        pg.escape_literal("a\0b")
+
+    # bytea parameters aren't text, and may contain anything.
+    assert pg.sql("SELECT $1::bytea", b"a\0b") == b"a\0b"
+    assert pg.sql("SELECT 1") == 1
+
+
 def test_error(pg):
     with pytest.raises(LibpqError, match="division by zero") as excinfo:
         pg.sql("SELECT 1/0")
