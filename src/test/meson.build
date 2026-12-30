@@ -26,6 +26,7 @@ if icu.found()
 endif
 
 subdir('perl')
+subdir('pytest')
 
 # Installed so that extensions can run pytest suites with PGXS, only when
 # pytest is enabled, like make does. pyproject.toml goes to the top of the pgxs

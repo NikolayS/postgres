@@ -13,6 +13,16 @@ subdir = src/test/pytest
 top_builddir = ../../..
 include $(top_builddir)/src/Makefile.global
 
+# Tests of the test framework itself.
+check:
+	$(pytest_check)
+
+installcheck:
+	$(pytest_installcheck)
+
+clean distclean:
+	rm -rf tmp_check
+
 # Installed so that extensions can run pytest suites with PGXS.
 # pyproject.toml goes to the top of the pgxs directory, because its pythonpath
 # setting is relative to its own location.
