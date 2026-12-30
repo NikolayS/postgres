@@ -366,10 +366,13 @@ class PGconn(contextlib.AbstractContextManager):
 
     def __exit__(self, *exc: object) -> None:
         # When another exception is already propagating, that is the real
-        # failure: abandon any pending background query rather than raising
-        # close()'s own "result never consumed" error on top of it.
+        # failure: don't raise close()'s own "result never consumed" error on
+        # top of it. The futures stay pending though, so that close() still
+        # cancels a query that is running; otherwise it would wait for that
+        # query forever, and the real failure would never be reported.
         if exc[0] is not None:
-            self._pending = []
+            for fut in self._pending:
+                fut.consumed = True
         self.close()
 
     def __del__(self, _warn: Any = warnings.warn) -> None:

@@ -216,6 +216,22 @@ def test_close_cancels_background_query(pg):
     pg.sql("ROLLBACK")
 
 
+def test_failure_in_with_block_cancels_background_query(pg):
+    """A test that fails while its connection's background query is blocked
+    reports that failure, rather than waiting forever for the query when the
+    with block closes the connection."""
+    pg.sql_batch("CREATE TABLE with_lock (i int)", "BEGIN", "LOCK TABLE with_lock")
+    with pytest.raises(ZeroDivisionError):
+        with pg.connect() as other:
+            other.sql("BEGIN")
+            blocked = other.background_sql("LOCK TABLE with_lock")
+            pg.wait_for_event("client backend", "relation")
+            1 / 0
+    with pytest.raises(LibpqError, match="canceling statement"):
+        blocked.result()
+    pg.sql("ROLLBACK")
+
+
 def test_unconsumed_background_result_fails(pg):
     """Forgetting to check the outcome of a background query is an error,
     because the query might have failed."""
