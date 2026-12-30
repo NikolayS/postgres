@@ -142,6 +142,15 @@ else:
         return datetime.datetime.fromisoformat(_to_isoformat(value))
 
 
+def _parse_time_of_day(value: str) -> datetime.time:
+    # 24:00:00 is the end of the day for PostgreSQL, and not the same value
+    # as 00:00:00. Python has no such time: fromisoformat() rejects it up to
+    # Python 3.13, but reads it as 00:00:00 since 3.14.
+    if value.startswith("24:"):
+        raise ValueError(f"time has no Python equivalent: {value}")
+    return _parse_time(value)
+
+
 def _or_text(parse: Callable[[str], Any]) -> Callable[[str], Any]:
     """Wrap a date/time parser so that a value Python can't represent is
     returned as the text the server sent, instead of failing the query.
@@ -161,7 +170,7 @@ def _or_text(parse: Callable[[str], Any]) -> Callable[[str], Any]:
 
 
 register_type_info("date", 1082, 1182, _or_text(datetime.date.fromisoformat))
-register_type_info("time", 1083, 1183, _or_text(_parse_time))
+register_type_info("time", 1083, 1183, _or_text(_parse_time_of_day))
 register_type_info("timestamp", 1114, 1115, _or_text(_parse_datetime))
 register_type_info("timestamptz", 1184, 1185, _or_text(_parse_datetime))
 register_type_info("uuid", 2950, 2951, uuid.UUID)

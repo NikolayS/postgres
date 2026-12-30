@@ -67,7 +67,12 @@ def test_timestamptz_result_is_aware(pg):
         ("SELECT 'infinity'::date", "infinity"),
         ("SELECT '0044-03-15 BC'::date", "0044-03-15 BC"),
         ("SELECT '10000-01-01'::date", "10000-01-01"),
+        # Not the same as 00:00:00, which is what Python 3.14 makes of it.
         ("SELECT '24:00:00'::time", "24:00:00"),
+        (
+            "SELECT ARRAY['24:00:00', '00:00:00']::time[]",
+            ["24:00:00", datetime.time(0)],
+        ),
         (
             "SELECT ARRAY['infinity', '2026-01-02 10:11:12+00']::timestamptz[]",
             [
