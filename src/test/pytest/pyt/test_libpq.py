@@ -59,6 +59,46 @@ def test_timestamptz_result_is_aware(pg):
     )
 
 
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        ("SELECT 'infinity'::timestamptz", "infinity"),
+        ("SELECT '-infinity'::timestamp", "-infinity"),
+        ("SELECT 'infinity'::date", "infinity"),
+        ("SELECT '0044-03-15 BC'::date", "0044-03-15 BC"),
+        ("SELECT '10000-01-01'::date", "10000-01-01"),
+        ("SELECT '24:00:00'::time", "24:00:00"),
+        (
+            "SELECT ARRAY['infinity', '2026-01-02 10:11:12+00']::timestamptz[]",
+            [
+                "infinity",
+                datetime.datetime(2026, 1, 2, 10, 11, 12, tzinfo=datetime.timezone.utc),
+            ],
+        ),
+    ],
+)
+def test_datetime_without_python_equivalent(pg, query, expected):
+    """Date/time values that Python's types can't hold come back as text."""
+    assert pg.sql(query) == expected
+
+
+def test_role_valid_until_infinity(pg):
+    pg.sql("CREATE ROLE regress_valid_forever VALID UNTIL 'infinity'")
+    assert (
+        pg.sql(
+            "SELECT rolvaliduntil FROM pg_roles"
+            " WHERE rolname = 'regress_valid_forever'"
+        )
+        == "infinity"
+    )
+
+
+def test_datetime_with_non_iso_datestyle(pg):
+    with pg.connect() as conn:
+        conn.sql("SET datestyle = 'German'")
+        assert conn.sql("SELECT '2026-01-02'::date") == "02.01.2026"
+
+
 def test_float_special_values(pg):
     nan, inf, minus_inf = pg.sql(
         "SELECT 'NaN'::float8, 'Infinity'::float8, '-Infinity'::float8"

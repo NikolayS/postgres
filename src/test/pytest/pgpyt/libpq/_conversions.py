@@ -142,10 +142,28 @@ else:
         return datetime.datetime.fromisoformat(_to_isoformat(value))
 
 
-register_type_info("date", 1082, 1182, datetime.date.fromisoformat)
-register_type_info("time", 1083, 1183, _parse_time)
-register_type_info("timestamp", 1114, 1115, _parse_datetime)
-register_type_info("timestamptz", 1184, 1185, _parse_datetime)
+def _or_text(parse: Callable[[str], Any]) -> Callable[[str], Any]:
+    """Wrap a date/time parser so that a value Python can't represent is
+    returned as the text the server sent, instead of failing the query.
+
+    PostgreSQL's date/time types hold values that Python's don't: infinity
+    and -infinity (e.g. a role's rolvaliduntil), years before 1 (BC) or after
+    9999, and 24:00:00. A session can also set a DateStyle other than ISO.
+    """
+
+    def convert(value: str) -> Any:
+        try:
+            return parse(value)
+        except ValueError:
+            return value
+
+    return convert
+
+
+register_type_info("date", 1082, 1182, _or_text(datetime.date.fromisoformat))
+register_type_info("time", 1083, 1183, _or_text(_parse_time))
+register_type_info("timestamp", 1114, 1115, _or_text(_parse_datetime))
+register_type_info("timestamptz", 1184, 1185, _or_text(_parse_datetime))
 register_type_info("uuid", 2950, 2951, uuid.UUID)
 register_type_info("json", 114, 199, json.loads)
 register_type_info("jsonb", 3802, 3807, json.loads)
