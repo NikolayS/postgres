@@ -240,6 +240,19 @@ def test_expected_warning(pg):
         assert pg.sql("SELECT warn_and_return()") == 42
 
 
+def test_other_warning_while_expecting_one_fails(pg):
+    """pytest.warns() only lets the expected WARNING pass. Another one from
+    the same statement still fails the query, while a NOTICE doesn't."""
+    with pytest.raises(PostgresWarning, match="second"):
+        with pytest.warns(PostgresWarning, match="first"):
+            pg.sql(
+                "DO $$ BEGIN RAISE WARNING 'first'; RAISE WARNING 'second'; END $$"
+            )
+
+    with pytest.warns(PostgresWarning, match="first"):
+        pg.sql("DO $$ BEGIN RAISE WARNING 'first'; RAISE NOTICE 'second'; END $$")
+
+
 def test_background_sql(pg):
     """A background query runs while its connection's owner does other
     things, and reports its result, error or warning from result()."""

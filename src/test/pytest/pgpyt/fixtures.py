@@ -6,10 +6,12 @@ import contextlib
 import itertools
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import warnings
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -68,6 +70,7 @@ def pytest_configure(config: pytest.Config) -> None:
     _asan.check_preload()
     _signals.install(config)
     config.pluginmanager.register(_CrashCheck(), "pgpyt-crash-check")
+    _make_warns_reemit_unexpected_warnings()
 
     # Here rather than in pyproject.toml, so that they also apply to projects
     # with their own pytest configuration, e.g. extensions. Added after the
@@ -79,6 +82,48 @@ def pytest_configure(config: pytest.Config) -> None:
     for line in _DEFAULT_WARNING_FILTERS:
         if _filter_target(line) not in configured:
             config.addinivalue_line("filterwarnings", line)
+
+
+def _make_warns_reemit_unexpected_warnings() -> None:
+    """Make pytest.warns() pass on the warnings it didn't expect, on pytest
+    versions that don't do so themselves.
+
+    Before pytest 8.0, pytest.warns() swallowed every warning raised inside
+    its block as long as one of them was the expected one. A test that
+    expects one WARNING from the server would then not notice any other. So
+    do what pytest 8.0 does: when the block ends, emit the warnings that
+    weren't expected again, for the warning filters to judge.
+    """
+    if pytest.version_tuple >= (8,):
+        return
+
+    # There's no public way to get at this. The pytest versions this is for
+    # (7.2 up to 7.4) are all released, so it can't change under us.
+    from _pytest.recwarn import WarningsChecker
+
+    original_exit = WarningsChecker.__exit__
+
+    def expected(checker: Any, w: warnings.WarningMessage) -> bool:
+        return issubclass(w.category, checker.expected_warning) and (
+            checker.match_expr is None
+            or re.search(checker.match_expr, str(w.message)) is not None
+        )
+
+    def exit_and_reemit(checker: Any, *exc: Any) -> None:
+        __tracebackhide__ = True  # Don't show in pytest stack traces
+        try:
+            original_exit(checker, *exc)
+        finally:
+            # expected_warning is None for the deprecated pytest.warns(None),
+            # which is how to ask for every warning to be swallowed.
+            if checker.expected_warning is not None:
+                for w in checker.list:
+                    if not expected(checker, w):
+                        warnings.warn_explicit(
+                            w.message, w.category, w.filename, w.lineno, source=w.source
+                        )
+
+    WarningsChecker.__exit__ = exit_and_reemit  # type: ignore[method-assign]
 
 
 def _filter_target(line: str) -> tuple[str, str]:
