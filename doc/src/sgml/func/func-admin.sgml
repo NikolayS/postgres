@@ -2510,6 +2510,177 @@ SELECT pg_size_pretty(sum(pg_relation_size(relid))) AS total_size
 
   </sect2>
 
+  <sect2 id="functions-admin-cluster">
+   <title>Same-Cluster Queries</title>
+
+   <indexterm><primary>pg_cluster_query</primary></indexterm>
+   <indexterm><primary>pg_cluster_exec</primary></indexterm>
+   <indexterm><primary>pg_cluster_table</primary></indexterm>
+
+   <para>
+    These functions start a new background worker for one statement in
+    the current database or another database of the same cluster.  They
+    require a client session on a primary server, matching database
+    encodings, and an available <xref linkend="guc-max-worker-processes"/>
+    slot.  They take a database name, never a connection string.  No
+    password, extension, or foreign server is required.
+   </para>
+
+   <variablelist>
+    <varlistentry>
+     <term>
+      <function>pg_cluster_query</function> (
+      <parameter>database</parameter> <type>text</type>,
+      <parameter>query</parameter> <type>text</type> )
+      <returnvalue>setof record</returnvalue>
+     </term>
+     <listitem>
+      <para>
+       Runs one read-only <command>SELECT</command>.  Supply a column
+       definition list matching the result types in order, even when the
+       query returns no rows.  Cast expressions in the target query if
+       necessary.  The following example measures a relation in the
+       database that owns it.
+<programlisting>
+SELECT * FROM pg_cluster_query('inventory',
+    $$SELECT pg_relation_size('public.part_idx')$$)
+    AS t(bytes bigint);
+</programlisting>
+      </para>
+     </listitem>
+    </varlistentry>
+
+    <varlistentry>
+     <term>
+      <function>pg_cluster_exec</function> (
+      <parameter>database</parameter> <type>text</type>,
+      <parameter>command</parameter> <type>text</type>
+      <optional>, <parameter>lock_timeout</parameter> <type>text</type>
+      <optional>, <parameter>statement_timeout</parameter> <type>text</type>
+      </optional></optional> )
+      <returnvalue>text</returnvalue>
+     </term>
+     <listitem>
+      <para>
+       Executes one <command>INSERT</command>, <command>UPDATE</command>,
+       <command>DELETE</command>, <command>MERGE</command>,
+       <command>REINDEX INDEX</command>, or <command>DROP INDEX</command>
+       and returns its command completion tag.  The command must not
+       return rows.  This function is prohibited in a read-only transaction.
+       The optional timeouts use the units of
+       <xref linkend="guc-lock-timeout"/> and
+       <xref linkend="guc-statement-timeout"/> and apply in the worker.
+       Use <literal>NULL</literal> to omit an option.
+      </para>
+
+      <para>
+       Index maintenance runs at top level.  Use a separate control
+       database for <literal>CONCURRENTLY</literal>.  A concurrent
+       operation in the caller's own database could wait for the caller's
+       snapshot, so the function rejects it.
+<programlisting>
+SELECT pg_cluster_exec('inventory',
+    'REINDEX INDEX CONCURRENTLY public.part_idx', NULL, '30min');
+</programlisting>
+      </para>
+     </listitem>
+    </varlistentry>
+
+    <varlistentry>
+     <term>
+      <function>pg_cluster_table</function> (
+      <parameter>database</parameter> <type>text</type>,
+      <parameter>schema</parameter> <type>text</type>,
+      <parameter>relation</parameter> <type>text</type>,
+      <parameter>column_mask</parameter> <type>boolean[]</type> )
+      <returnvalue>setof record</returnvalue>
+     </term>
+     <listitem>
+      <para>
+       Implements the three-part name syntax in
+       <xref linkend="ddl-schemas-create"/>.  The parser supplies the
+       column definitions and a Boolean array indicating which columns
+       the query references.  The worker substitutes nulls for unneeded
+       columns.  This function accepts identifiers as data and does not
+       require permission to run arbitrary queries.
+      </para>
+      <para>
+       An explicit call must supply the original column names, types,
+       type modifiers and collations.  Specify one non-null Boolean
+       per column in table order, omitting dropped columns, or pass
+       <literal>NULL</literal> to read every column.
+      </para>
+     </listitem>
+    </varlistentry>
+   </variablelist>
+
+   <para>
+    By default only superusers may use these functions.  Grant
+    <literal>EXECUTE</literal> on the required function in
+    <emphasis>both</emphasis> databases.  For example, to allow a login
+    to read tables using three-part names, run the following in each
+    database:
+<programlisting>
+GRANT EXECUTE ON FUNCTION pg_cluster_table(text, text, text, boolean[]) TO analyst;
+</programlisting>
+    The worker uses the authenticated login role.  The role must have
+    <literal>LOGIN</literal>, <literal>CONNECT</literal> on the target
+    database and the usual privileges for the statement.  Row security
+    applies in the target.  Calls under a changed identity, in a
+    security-restricted operation or from another worker are rejected.
+    The worker starts with the target's database and role settings and
+    a <varname>search_path</varname> of <literal>pg_catalog</literal>.
+    For calls to the current database the worker defaults to a
+    <varname>lock_timeout</varname> of 30 seconds.  Calls to another
+    database keep the target's default.  Explicit server, database and
+    role settings take precedence.  A
+    nonzero <varname>lock_timeout</varname> in the calling session
+    overrides these settings, as does an explicit timeout argument.
+    If <varname>row_security</varname> is off in the calling session,
+    it is also turned off in the worker.
+    Qualify application objects explicitly.
+   </para>
+
+   <warning>
+    <para>
+     Granting access authorizes internal sessions.  The worker does not
+     consult <filename>pg_hba.conf</filename>, fire login event triggers,
+     load session preload libraries or enforce per-role and per-database
+     client connection limits.  Do not grant access where those controls
+     are needed to isolate databases.  A read-only transaction can still
+     invoke functions with external side effects.
+    </para>
+   </warning>
+
+   <para>
+    Each call has its own session, transaction and snapshot.  The worker
+    cannot see the caller's uncommitted changes or temporary tables.
+    Rolling back the caller cannot undo a committed command.  The caller
+    waits for the worker and requests termination on error or cancellation.
+    A command can commit even if the caller sees a cancellation,
+    timeout or communication failure.  Check the target before retrying.
+    Concurrent index maintenance can spend considerable time waiting for
+    old snapshots.  A timeout can interrupt it and leave an invalid index.
+    Avoid holding locks the worker will need.  The deadlock detector
+    cannot see a wait for the worker's output.  For example, simultaneous
+    concurrent reindex operations in opposite directions can wait for
+    each other's callers.  Set an appropriate timeout in the calling
+    session to bound the entire operation.
+   </para>
+
+   <para>
+    Results are materialized in the caller and can spill to temporary
+    files.  Supported types include built-in integers, floating-point
+    types, <type>numeric</type>, <type>boolean</type>, character types,
+    <type>bytea</type>, date and time types, <type>uuid</type>,
+    <type>json</type>, <type>jsonb</type>, network addresses, geometric types, common catalog types and
+    selected built-in arrays.  User-defined types, domains and composite
+    columns are unsupported.  An object identifier returned by the
+    worker is a number from the target database.  Functions applied to
+    it in the caller resolve it in the caller's catalogs.
+   </para>
+  </sect2>
+
   <sect2 id="functions-admin-genfile">
    <title>Generic File Access Functions</title>
 

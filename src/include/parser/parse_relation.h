@@ -23,6 +23,12 @@ extern ParseNamespaceItem *refnameNamespaceItem(ParseState *pstate,
 												const char *refname,
 												int location,
 												int *sublevels_up);
+extern ParseNamespaceItem *refnameNamespaceItemExt(ParseState *pstate,
+												   const char *catalogname,
+												   const char *schemaname,
+												   const char *refname,
+												   int location,
+												   int *sublevels_up);
 extern CommonTableExpr *scanNameSpaceForCTE(ParseState *pstate,
 											const char *refname,
 											Index *ctelevelsup);
@@ -108,11 +114,12 @@ extern RTEPermissionInfo *addRTEPermissionInfo(List **rteperminfos,
 											   RangeTblEntry *rte);
 extern RTEPermissionInfo *getRTEPermissionInfo(List *rteperminfos,
 											   RangeTblEntry *rte);
+extern void checkFunctionLocking(RangeTblEntry *rte);
 extern bool isLockedRefname(ParseState *pstate, const char *refname);
 extern void addNSItemToQuery(ParseState *pstate, ParseNamespaceItem *nsitem,
 							 bool addToJoinList,
 							 bool addToRelNameSpace, bool addToVarNameSpace);
-pg_noreturn extern void errorMissingRTE(ParseState *pstate, RangeVar *relation);
+pg_noreturn extern void errorMissingRTE(ParseState *pstate, ColumnRef *cref);
 pg_noreturn extern void errorMissingColumn(ParseState *pstate,
 										   const char *relname, const char *colname, int location);
 extern void expandRTE(RangeTblEntry *rte, int rtindex, int sublevels_up,

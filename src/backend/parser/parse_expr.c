@@ -519,7 +519,6 @@ transformColumnRef(ParseState *pstate, ColumnRef *cref)
 	{
 		CRERR_NO_COLUMN,
 		CRERR_NO_RTE,
-		CRERR_WRONG_DB,
 		CRERR_TOO_MANY
 	}			crerr = CRERR_NO_COLUMN;
 	const char *err;
@@ -630,9 +629,6 @@ transformColumnRef(ParseState *pstate, ColumnRef *cref)
 	 * will take care of it before it ever gets here.  Also, "A.*" etc will
 	 * be expanded by transformTargetList if they appear at SELECT top level,
 	 * so here we are only going to see them as function or operator inputs.
-	 *
-	 * Currently, if a catalog name is given then it must equal the current
-	 * database name; we check it here and then discard it.
 	 *----------
 	 */
 	switch (list_length(cref->fields))
@@ -772,19 +768,9 @@ transformColumnRef(ParseState *pstate, ColumnRef *cref)
 				nspname = strVal(field2);
 				relname = strVal(field3);
 
-				/*
-				 * We check the catalog name and then ignore it.
-				 */
-				if (strcmp(catname, get_database_name(MyDatabaseId)) != 0)
-				{
-					crerr = CRERR_WRONG_DB;
-					break;
-				}
-
 				/* Locate the referenced nsitem */
-				nsitem = refnameNamespaceItem(pstate, nspname, relname,
-											  cref->location,
-											  &levels_up);
+				nsitem = refnameNamespaceItemExt(pstate, catname, nspname,
+												 relname, cref->location, &levels_up);
 				if (nsitem == NULL)
 				{
 					crerr = CRERR_NO_RTE;
@@ -859,15 +845,7 @@ transformColumnRef(ParseState *pstate, ColumnRef *cref)
 				errorMissingColumn(pstate, relname, colname, cref->location);
 				break;
 			case CRERR_NO_RTE:
-				errorMissingRTE(pstate, makeRangeVar(nspname, relname,
-													 cref->location));
-				break;
-			case CRERR_WRONG_DB:
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("cross-database references are not implemented: %s",
-								NameListToString(cref->fields)),
-						 parser_errposition(pstate, cref->location)));
+				errorMissingRTE(pstate, cref);
 				break;
 			case CRERR_TOO_MANY:
 				ereport(ERROR,

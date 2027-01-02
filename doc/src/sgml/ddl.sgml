@@ -3384,9 +3384,11 @@ SELECT * FROM information WHERE group_id = 2 FOR UPDATE;
   <para>
    A <productname>PostgreSQL</productname> database cluster contains
    one or more named databases.  Roles and a few other object types are
-   shared across the entire cluster.  A client connection to the server
-   can only access data in a single database, the one specified in the
-   connection request.
+   shared across the entire cluster.  A client connection belongs to
+   the database specified in the connection request.  With appropriate
+   privileges, a session can also ask a separate worker to access data
+   in another database of the cluster (see
+   <xref linkend="functions-admin-cluster"/>).
   </para>
 
   <note>
@@ -3490,9 +3492,54 @@ CREATE SCHEMA myschema;
 <synopsis>
 <replaceable>database</replaceable><literal>.</literal><replaceable>schema</replaceable><literal>.</literal><replaceable>table</replaceable>
 </synopsis>
-    can be used too, but at present this is just for pro forma
-    compliance with the SQL standard.  If you write a database name,
-    it must be the same as the database you are connected to.
+    names a local object if the database is the current database.
+    In a <literal>FROM</literal> clause it can also read a relation
+    in another database of the same cluster, subject to the privileges
+    and restrictions of <link linkend="functions-admin-cluster"><function>pg_cluster_table</function></link>.
+    For example, from a database other than <literal>inventory</literal>:
+<programlisting>
+SELECT p.id, p.descr FROM inventory.public.part AS p WHERE p.id = 1;
+</programlisting>
+    The parser starts a worker to determine the columns, including for
+    <command>PREPARE</command> or <command>EXPLAIN</command>.  Execution
+    starts another worker to read the referenced columns of all
+    rows visible to the login role.  The usual column privileges
+    and row security policies apply in the target.  Each scan takes
+    an independent snapshot.  Cross-database table references are
+    rejected at <literal>REPEATABLE READ</literal> and
+    <literal>SERIALIZABLE</literal> isolation.  Filtering, joins,
+    sorting and limits are local.  For a single target snapshot or to avoid transferring
+    unwanted rows, put the complete query in
+    <function>pg_cluster_query</function>.
+   </para>
+
+   <para>
+    Use a table alias or <literal>database.schema.table.column</literal>
+    to disambiguate tables with the same name.  The shorter form
+    <literal>schema.table.column</literal> refers to the current database.
+    The planner can use a positive row estimate from the target's
+    <structname>pg_class</structname> at parse time.  For stored views
+    or when no such estimate is available it uses the function's row
+    estimate (normally 1000).
+   </para>
+
+   <para>
+    A table must have at least one column.  All columns, including
+    unreferenced columns, must have supported types and use the
+    database default collation or <literal>C</literal>.  The default collation is
+    interpreted in the calling database.  The scan does not expose
+    system columns, support <literal>ONLY</literal> or row locking,
+    or allow the remote relation as a modification target.
+    Stored views use a function call with an explicit column definition
+    list.  Readers of such a view need their own privileges to run
+    the function and read the target, even if they have permission
+    to read the view.  Materialized views using these functions cannot
+    be populated, since that is a security-restricted operation.
+    There is no cross-database dependency.  Each execution
+    resolves the names again and checks the column definitions, so a
+    changed definition can require recreating a view or preparing a new
+    statement.  A replacement relation with the same name and matching
+    columns is read in place of the original.
    </para>
 
    <para>

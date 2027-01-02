@@ -14,6 +14,7 @@ include $(top_builddir)/src/Makefile.global
 
 OBJS = \
 	backend_startup.o \
+	clusterquery.o \
 	cmdtag.o \
 	dest.o \
 	fastpath.o \

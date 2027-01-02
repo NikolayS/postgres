@@ -12673,6 +12673,21 @@ get_from_clause(Query *query, const char *prefix, deparse_context *context)
 	}
 }
 
+/* Can the column definitions also serve as the column aliases? */
+static bool
+coldeflist_matches_aliases(RangeTblFunction *rtfunc, deparse_columns *colinfo)
+{
+	int			i = 0;
+
+	foreach_node(String, name, rtfunc->funccolnames)
+	{
+		if (strcmp(strVal(name), colinfo->colnames[i]) != 0)
+			return false;
+		i++;
+	}
+	return true;
+}
+
 static void
 get_from_clause_item(Node *jtnode, Query *query, deparse_context *context)
 {
@@ -12717,9 +12732,13 @@ get_from_clause_item(Node *jtnode, Query *query, deparse_context *context)
 				 * has both a coldeflist and WITH ORDINALITY. If it has both,
 				 * we must use ROWS FROM() syntax to avoid ambiguity about
 				 * whether the coldeflist includes the ordinality column.
+				 *
+				 * Keep column definitions separate from differing aliases,
+				 * since a function may check the original column names.
 				 */
 				if (list_length(rte->functions) == 1 &&
-					(rtfunc1->funccolnames == NIL || !rte->funcordinality))
+					(rtfunc1->funccolnames == NIL || !rte->funcordinality) &&
+					coldeflist_matches_aliases(rtfunc1, colinfo))
 				{
 					get_rule_expr_funccall(rtfunc1->funcexpr, context, true);
 					/* we'll print the coldeflist below, if it has one */

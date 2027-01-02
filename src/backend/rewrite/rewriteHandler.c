@@ -267,6 +267,16 @@ AcquireRewriteLocks(Query *parsetree,
 				rte->joinaliasvars = newaliasvars;
 				break;
 
+			case RTE_FUNCTION:
+
+				/*
+				 * A parse-time row estimate from a stored query may be
+				 * arbitrarily stale.  Use the function's own estimate.
+				 */
+				foreach_node(RangeTblFunction, func, rte->functions)
+					func->funcestimatedrows = 0;
+				break;
+
 			case RTE_SUBQUERY:
 
 				/*
@@ -1964,6 +1974,8 @@ markQueryForLocking(Query *qry, Node *jtnode,
 			markQueryForLocking(rte->subquery, (Node *) rte->subquery->jointree,
 								strength, waitPolicy, true);
 		}
+		else if (rte->rtekind == RTE_FUNCTION)
+			checkFunctionLocking(rte);
 		/* other RTE types are unaffected by FOR UPDATE */
 	}
 	else if (IsA(jtnode, FromExpr))

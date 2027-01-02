@@ -455,6 +455,9 @@ ClosestMatchState
 Clump
 ClusterInfo
 ClusterParams
+ClusterRequest
+ClusterResult
+ClusterWorker
 CmdType
 CoalesceExpr
 CoerceParamHook
