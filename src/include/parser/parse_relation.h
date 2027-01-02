@@ -23,6 +23,12 @@ extern ParseNamespaceItem *refnameNamespaceItem(ParseState *pstate,
 												const char *refname,
 												int location,
 												int *sublevels_up);
+extern ParseNamespaceItem *refnameNamespaceItemExt(ParseState *pstate,
+												   const char *catalogname,
+												   const char *schemaname,
+												   const char *refname,
+												   int location,
+												   int *sublevels_up);
 extern CommonTableExpr *scanNameSpaceForCTE(ParseState *pstate,
 											const char *refname,
 											Index *ctelevelsup);

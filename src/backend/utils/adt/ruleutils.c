@@ -12717,9 +12717,14 @@ get_from_clause_item(Node *jtnode, Query *query, deparse_context *context)
 				 * has both a coldeflist and WITH ORDINALITY. If it has both,
 				 * we must use ROWS FROM() syntax to avoid ambiguity about
 				 * whether the coldeflist includes the ordinality column.
+				 *
+				 * Also keep pg_cluster_table's column definitions separate
+				 * from aliases, as it checks the original names at run time.
 				 */
 				if (list_length(rte->functions) == 1 &&
-					(rtfunc1->funccolnames == NIL || !rte->funcordinality))
+					(rtfunc1->funccolnames == NIL || !rte->funcordinality) &&
+					!(IsA(rtfunc1->funcexpr, FuncExpr) &&
+					  ((FuncExpr *) rtfunc1->funcexpr)->funcid == F_PG_CLUSTER_TABLE))
 				{
 					get_rule_expr_funccall(rtfunc1->funcexpr, context, true);
 					/* we'll print the coldeflist below, if it has one */

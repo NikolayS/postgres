@@ -22,6 +22,7 @@
 #include "catalog/catalog.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_amproc.h"
+#include "catalog/pg_collation_d.h"
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_type.h"
 #include "commands/defrem.h"
@@ -41,8 +42,10 @@
 #include "parser/parse_type.h"
 #include "parser/parser.h"
 #include "rewrite/rewriteManip.h"
+#include "tcop/clusterquery.h"
 #include "utils/builtins.h"
 #include "utils/catcache.h"
+#include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 #include "utils/syscache.h"
@@ -391,12 +394,71 @@ transformJoinOnClause(ParseState *pstate, JoinExpr *j, List *namespace)
 }
 
 /*
+ * Turn a cross-database FROM item into a typed call of pg_cluster_table.
+ * Use the built-in OID and text constants so that neither function lookup
+ * nor the interpretation of the identifiers depends on the search path.
+ */
+static ParseNamespaceItem *
+transformClusterTable(ParseState *pstate, RangeVar *r)
+{
+	ParseCallbackState pcbstate;
+	TupleDesc	tupdesc;
+	List	   *coldefs = NIL;
+	const char *names[] = {r->catalogname, r->schemaname, r->relname};
+	List	   *args = NIL;
+	FuncExpr   *func;
+	RangeFunction *rangefunc = makeNode(RangeFunction);
+	ParseNamespaceItem *nsitem;
+
+	if (!r->inh)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("ONLY is not supported for cross-database tables"),
+				 parser_errposition(pstate, r->location)));
+	if (isLockedRefname(pstate, r->alias ? r->alias->aliasname : r->relname))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("row locking is not supported for cross-database tables"),
+				 parser_errposition(pstate, r->location)));
+
+	setup_parser_errposition_callback(&pcbstate, pstate, r->location);
+	tupdesc = DescribeClusterTable(r);
+	cancel_parser_errposition_callback(&pcbstate);
+	for (int i = 0; i < tupdesc->natts; i++)
+	{
+		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
+
+		coldefs = lappend(coldefs, makeColumnDef(NameStr(attr->attname),
+												 attr->atttypid, attr->atttypmod,
+												 attr->attcollation));
+	}
+	FreeTupleDesc(tupdesc);
+
+	for (int i = 0; i < lengthof(names); i++)
+		args = lappend(args, makeConst(TEXTOID, -1, DEFAULT_COLLATION_OID, -1,
+									   CStringGetTextDatum(names[i]), false, false));
+	func = makeFuncExpr(F_PG_CLUSTER_TABLE, RECORDOID, args,
+						InvalidOid, DEFAULT_COLLATION_OID, COERCE_EXPLICIT_CALL);
+	func->funcretset = true;
+	func->location = r->location;
+	rangefunc->alias = r->alias;
+	nsitem = addRangeTableEntryForFunction(pstate, list_make1(r->relname),
+										   list_make1(func), list_make1(coldefs),
+										   rangefunc, false, true);
+	nsitem->p_cluster_table = r;
+	return nsitem;
+}
+
+/*
  * transformTableEntry --- transform a RangeVar (simple relation reference)
  */
 static ParseNamespaceItem *
 transformTableEntry(ParseState *pstate, RangeVar *r)
 {
-	/* addRangeTableEntry does all the work */
+	if (r->catalogname &&
+		strcmp(r->catalogname, get_database_name(MyDatabaseId)) != 0)
+		return transformClusterTable(pstate, r);
+
 	return addRangeTableEntry(pstate, r, r->alias, r->inh, true);
 }
 
@@ -1587,6 +1649,7 @@ transformFromClauseItem(ParseState *pstate, Node *n,
 			jnsitem->p_lateral_only = false;
 			jnsitem->p_lateral_ok = true;
 			jnsitem->p_returning_type = VAR_RETURNING_DEFAULT;
+			jnsitem->p_cluster_table = NULL;
 			/* Per SQL, we must check for alias conflicts */
 			checkNameSpaceConflicts(pstate, list_make1(jnsitem), my_namespace);
 			my_namespace = lappend(my_namespace, jnsitem);

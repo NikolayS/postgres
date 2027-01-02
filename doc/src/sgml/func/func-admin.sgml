@@ -2515,6 +2515,7 @@ SELECT pg_size_pretty(sum(pg_relation_size(relid))) AS total_size
 
    <indexterm><primary>pg_cluster_query</primary></indexterm>
    <indexterm><primary>pg_cluster_exec</primary></indexterm>
+   <indexterm><primary>pg_cluster_table</primary></indexterm>
 
    <para>
     These functions start a new background worker for one statement in
@@ -2585,16 +2586,35 @@ SELECT pg_cluster_exec('inventory',
      </listitem>
     </varlistentry>
 
+    <varlistentry>
+     <term>
+      <function>pg_cluster_table</function> (
+      <parameter>database</parameter> <type>text</type>,
+      <parameter>schema</parameter> <type>text</type>,
+      <parameter>relation</parameter> <type>text</type> )
+      <returnvalue>setof record</returnvalue>
+     </term>
+     <listitem>
+      <para>
+       Reads all columns of a relation in a read-only transaction.
+       The three-part name syntax in <xref linkend="ddl-schemas-create"/>
+       supplies the column definitions automatically.  An explicit call
+       must supply the original column names, types, type modifiers and
+       collations.  This function accepts identifiers as data and does
+       not require permission to run arbitrary queries.
+      </para>
+     </listitem>
+    </varlistentry>
    </variablelist>
 
    <para>
     By default only superusers may use these functions.  Grant
     <literal>EXECUTE</literal> on the required function in
     <emphasis>both</emphasis> databases.  For example, to allow a login
-    to run read-only queries, run the following in each
+    to read tables using three-part names, run the following in each
     database:
 <programlisting>
-GRANT EXECUTE ON FUNCTION pg_cluster_query(text, text) TO analyst;
+GRANT EXECUTE ON FUNCTION pg_cluster_table(text, text, text) TO analyst;
 </programlisting>
     The worker uses the authenticated login role.  The role must have
     <literal>LOGIN</literal>, <literal>CONNECT</literal> on the target

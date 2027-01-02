@@ -12,6 +12,10 @@
 #ifndef TCOP_CLUSTERQUERY_H
 #define TCOP_CLUSTERQUERY_H
 
+#include "access/tupdesc.h"
+#include "nodes/primnodes.h"
+
 extern void ClusterWorkerMain(Datum main_arg);
+extern TupleDesc DescribeClusterTable(const RangeVar *relation);
 
 #endif

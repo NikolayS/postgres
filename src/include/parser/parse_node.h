@@ -297,6 +297,7 @@ struct ParseNamespaceItem
 	bool		p_lateral_only; /* Is only visible to LATERAL expressions? */
 	bool		p_lateral_ok;	/* If so, does join type allow use? */
 	VarReturningType p_returning_type;	/* Is OLD/NEW for use in RETURNING? */
+	RangeVar   *p_cluster_table;	/* Original cross-database table, if any */
 };
 
 /*

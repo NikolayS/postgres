@@ -22,6 +22,7 @@
 #include "catalog/heap.h"
 #include "catalog/namespace.h"
 #include "funcapi.h"
+#include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "parser/parse_enr.h"
@@ -75,8 +76,10 @@ typedef struct
 static ParseNamespaceItem *scanNameSpaceForRefname(ParseState *pstate,
 												   const char *refname,
 												   int location);
-static ParseNamespaceItem *scanNameSpaceForRelid(ParseState *pstate, Oid relid,
-												 int location);
+static ParseNamespaceItem *scanNameSpaceForRelation(ParseState *pstate, Oid relid,
+													const char *catalogname,
+													const char *schemaname,
+													const char *refname, int location);
 static void check_lateral_ref_ok(ParseState *pstate, ParseNamespaceItem *nsitem,
 								 int location);
 static int	scanRTEForColumn(ParseState *pstate, RangeTblEntry *rte,
@@ -120,8 +123,8 @@ static bool rte_visible_if_qualified(ParseState *pstate, RangeTblEntry *rte);
  * A qualified refname (schemaname != NULL) can only match a relation item
  * that (a) has no alias and (b) is for the same relation identified by
  * schemaname.refname.  In this case we convert schemaname.refname to a
- * relation OID and search by relid, rather than by alias name.  This is
- * peculiar, but it's what SQL says to do.  While processing a query's
+ * relation OID and search by relid.  Cross-database tables have no local
+ * OID, so we match their original names instead.  While processing a query's
  * RETURNING list, there may be additional namespace items for OLD and NEW,
  * with the same relation OID as the target namespace item.  These are
  * ignored in the search, since they don't match by schemaname.refname.
@@ -133,12 +136,26 @@ refnameNamespaceItem(ParseState *pstate,
 					 int location,
 					 int *sublevels_up)
 {
+	return refnameNamespaceItemExt(pstate, NULL, schemaname, refname,
+								   location, sublevels_up);
+}
+
+/* As above, but also accept an explicit database name. */
+ParseNamespaceItem *
+refnameNamespaceItemExt(ParseState *pstate,
+						const char *catalogname,
+						const char *schemaname,
+						const char *refname,
+						int location,
+						int *sublevels_up)
+{
 	Oid			relId = InvalidOid;
 
 	if (sublevels_up)
 		*sublevels_up = 0;
 
-	if (schemaname != NULL)
+	if (schemaname != NULL &&
+		(!catalogname || strcmp(catalogname, get_database_name(MyDatabaseId)) == 0))
 	{
 		Oid			namespaceId;
 
@@ -151,19 +168,17 @@ refnameNamespaceItem(ParseState *pstate,
 		 * match a schema name the user hasn't got access to.
 		 */
 		namespaceId = LookupNamespaceNoError(schemaname);
-		if (!OidIsValid(namespaceId))
-			return NULL;
-		relId = get_relname_relid(refname, namespaceId);
-		if (!OidIsValid(relId))
-			return NULL;
+		if (OidIsValid(namespaceId))
+			relId = get_relname_relid(refname, namespaceId);
 	}
 
 	while (pstate != NULL)
 	{
 		ParseNamespaceItem *result;
 
-		if (OidIsValid(relId))
-			result = scanNameSpaceForRelid(pstate, relId, location);
+		if (schemaname != NULL)
+			result = scanNameSpaceForRelation(pstate, relId, catalogname,
+											  schemaname, refname, location);
 		else
 			result = scanNameSpaceForRefname(pstate, refname, location);
 
@@ -231,14 +246,16 @@ scanNameSpaceForRefname(ParseState *pstate, const char *refname, int location)
 
 /*
  * Search the query's table namespace for a relation item matching the
- * given relation OID.  Return the nsitem if a unique match, or NULL
+ * given qualified name.  Return the nsitem if a unique match, or NULL
  * if no match.  Raise error if multiple matches.
  *
  * See the comments for refnameNamespaceItem to understand why this
  * acts the way it does.
  */
 static ParseNamespaceItem *
-scanNameSpaceForRelid(ParseState *pstate, Oid relid, int location)
+scanNameSpaceForRelation(ParseState *pstate, Oid relid,
+						 const char *catalogname, const char *schemaname,
+						 const char *refname, int location)
 {
 	ParseNamespaceItem *result = NULL;
 	ListCell   *l;
@@ -258,20 +275,29 @@ scanNameSpaceForRelid(ParseState *pstate, Oid relid, int location)
 		if (nsitem->p_returning_type != VAR_RETURNING_DEFAULT)
 			continue;
 
-		/* yes, the test for alias == NULL should be there... */
-		if (rte->rtekind == RTE_RELATION &&
-			rte->relid == relid &&
-			rte->alias == NULL)
+		/* An alias hides the original table name. */
+		if (rte->alias)
+			continue;
+		if (nsitem->p_cluster_table)
 		{
-			if (result)
-				ereport(ERROR,
-						(errcode(ERRCODE_AMBIGUOUS_ALIAS),
-						 errmsg("table reference %u is ambiguous",
-								relid),
-						 parser_errposition(pstate, location)));
-			check_lateral_ref_ok(pstate, nsitem, location);
-			result = nsitem;
+			RangeVar   *r = nsitem->p_cluster_table;
+
+			if ((catalogname && strcmp(catalogname, r->catalogname) != 0) ||
+				strcmp(schemaname, r->schemaname) != 0 ||
+				strcmp(refname, r->relname) != 0)
+				continue;
 		}
+		else if (!OidIsValid(relid) ||
+				 rte->rtekind != RTE_RELATION || rte->relid != relid)
+			continue;
+
+		if (result)
+			ereport(ERROR,
+					(errcode(ERRCODE_AMBIGUOUS_ALIAS),
+					 errmsg("table reference \"%s\" is ambiguous", refname),
+					 parser_errposition(pstate, location)));
+		check_lateral_ref_ok(pstate, nsitem, location);
+		result = nsitem;
 	}
 	return result;
 }
@@ -428,7 +454,7 @@ searchRangeTableForRel(ParseState *pstate, RangeVar *relation)
  *
  * Per SQL, two alias-less plain relation RTEs do not conflict even if
  * they have the same eref->aliasname (ie, same relation name), if they
- * are for different relation OIDs (implying they are in different schemas).
+ * are for different relation OIDs, schemas or databases.
  *
  * We ignore the lateral-only flags in the namespace items: the lists must
  * not conflict, even when all items are considered visible.  However,
@@ -460,10 +486,22 @@ checkNameSpaceConflicts(ParseState *pstate, List *namespace1,
 				continue;
 			if (strcmp(aliasname2, aliasname1) != 0)
 				continue;		/* definitely no conflict */
-			if (rte1->rtekind == RTE_RELATION && rte1->alias == NULL &&
-				rte2->rtekind == RTE_RELATION && rte2->alias == NULL &&
-				rte1->relid != rte2->relid)
-				continue;		/* no conflict per SQL rule */
+			if (rte1->alias == NULL && rte2->alias == NULL)
+			{
+				RangeVar   *r1 = nsitem1->p_cluster_table;
+				RangeVar   *r2 = nsitem2->p_cluster_table;
+
+				if (r1 && r2 &&
+					(strcmp(r1->catalogname, r2->catalogname) != 0 ||
+					 strcmp(r1->schemaname, r2->schemaname) != 0))
+					continue;
+				if ((r1 && rte2->rtekind == RTE_RELATION) ||
+					(r2 && rte1->rtekind == RTE_RELATION))
+					continue;
+				if (rte1->rtekind == RTE_RELATION && rte2->rtekind == RTE_RELATION &&
+					rte1->relid != rte2->relid)
+					continue;	/* no conflict per SQL rule */
+			}
 			ereport(ERROR,
 					(errcode(ERRCODE_DUPLICATE_ALIAS),
 					 errmsg("table name \"%s\" specified more than once",
@@ -1379,6 +1417,7 @@ buildNSItemFromTupleDesc(RangeTblEntry *rte, Index rtindex,
 	nsitem->p_lateral_only = false;
 	nsitem->p_lateral_ok = true;
 	nsitem->p_returning_type = VAR_RETURNING_DEFAULT;
+	nsitem->p_cluster_table = NULL;
 
 	return nsitem;
 }
@@ -1442,6 +1481,7 @@ buildNSItemFromLists(RangeTblEntry *rte, Index rtindex,
 	nsitem->p_lateral_only = false;
 	nsitem->p_lateral_ok = true;
 	nsitem->p_returning_type = VAR_RETURNING_DEFAULT;
+	nsitem->p_cluster_table = NULL;
 
 	return nsitem;
 }
@@ -2338,6 +2378,7 @@ addRangeTableEntryForJoin(ParseState *pstate,
 	nsitem->p_lateral_only = false;
 	nsitem->p_lateral_ok = true;
 	nsitem->p_returning_type = VAR_RETURNING_DEFAULT;
+	nsitem->p_cluster_table = NULL;
 
 	return nsitem;
 }

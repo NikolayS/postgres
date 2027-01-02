@@ -27,6 +27,7 @@ tests += {
       't/016_heap_scan_stream.pl',
       't/017_toast_oid_reuse.pl',
       't/018_cluster.pl',
+      't/019_cluster_names.pl',
     ],
     # The injection points are cluster-wide, so disable installcheck
     'runningcheck': false,

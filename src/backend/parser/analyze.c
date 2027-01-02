@@ -2711,6 +2711,7 @@ addNSItemForReturning(ParseState *pstate, const char *aliasname,
 	nsitem->p_perminfo = pstate->p_target_nsitem->p_perminfo;
 	nsitem->p_nscolumns = nscolumns;
 	nsitem->p_returning_type = returning_type;
+	nsitem->p_cluster_table = NULL;
 
 	/* add it to the query namespace as a table-only item */
 	addNSItemToQuery(pstate, nsitem, false, true, false);

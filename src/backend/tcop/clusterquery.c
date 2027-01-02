@@ -19,8 +19,10 @@
 
 #include "access/heaptoast.h"
 #include "access/htup_details.h"
+#include "access/table.h"
 #include "access/xact.h"
 #include "access/xlog.h"
+#include "catalog/pg_collation_d.h"
 #include "catalog/pg_database.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
@@ -32,6 +34,7 @@
 #include "libpq/protocol.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
+#include "nodes/makefuncs.h"
 #include "parser/analyze.h"
 #include "pgstat.h"
 #include "postmaster/bgworker.h"
@@ -46,6 +49,7 @@
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/rel.h"
 #include "utils/rls.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
@@ -66,8 +70,11 @@ typedef struct ClusterRequest
 	Oid			function;
 	bool		self;
 	bool		row_security;
+	bool		describe;
 	int			lock_timeout;
 	int			statement_timeout;
+	NameData	schema;
+	NameData	relation;
 	Size		queue_offset;
 } ClusterRequest;
 
@@ -87,7 +94,7 @@ typedef struct ClusterResult
 
 /*
  * A worker does not perform client authentication.  Require permission
- * in each database, even without a second login.  Never turn
+ * in each database, including for a parse-time description.  Never turn
  * a temporary change of identity into a fresh login.
  */
 static void
@@ -114,7 +121,7 @@ check_cluster_access(Oid function)
 
 /* Never resolve an arbitrary target type OID in the caller's catalogs. */
 static void
-check_cluster_attribute(Form_pg_attribute attr)
+check_cluster_attribute(Form_pg_attribute attr, bool table)
 {
 	switch (attr->atttypid)
 	{
@@ -168,54 +175,101 @@ check_cluster_attribute(Form_pg_attribute attr)
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("type %s is not supported in cluster query results",
 							format_type_be(attr->atttypid)),
+					 table ?
+					 errhint("Use pg_cluster_query to select only supported columns.") :
 					 errhint("Cast the column to a supported type in the target database.")));
 	}
 }
 
-/* Check result types before transmitting even the first row. */
+/*
+ * Transmit only database-independent metadata.  RowDescription would
+ * strip domains and omit the column collation.  Physical column numbers
+ * (and holes from dropped columns) have no meaning to the caller.
+ */
 static void
-send_cluster_description(TupleDesc desc)
+send_cluster_description(TupleDesc desc, bool table)
 {
 	StringInfoData buf;
+	int			ncols = 0;
+
+	for (int i = 0; i < desc->natts; i++)
+		if (!TupleDescAttr(desc, i)->attisdropped)
+			ncols++;
+	if (table && !ncols)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cluster table must have at least one column")));
 
 	pq_beginmessage(&buf, CLUSTER_DESC);
-	pq_sendint16(&buf, desc->natts);
+	pq_sendint16(&buf, ncols);
 	for (int i = 0; i < desc->natts; i++)
 	{
 		Form_pg_attribute att = TupleDescAttr(desc, i);
 
-		check_cluster_attribute(att);
+		if (att->attisdropped)
+			continue;
+		check_cluster_attribute(att, table);
+		if (table && OidIsValid(att->attcollation) &&
+			att->attcollation != DEFAULT_COLLATION_OID &&
+			att->attcollation != C_COLLATION_OID)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("unsupported collation for cluster table column \"%s\"",
+							NameStr(att->attname))));
+		pq_sendstring(&buf, NameStr(att->attname));
 		pq_sendint32(&buf, att->atttypid);
 		pq_sendint32(&buf, att->atttypmod);
+		pq_sendint32(&buf, att->attcollation);
 	}
 	pq_endmessage(&buf);
 }
 
 /* Check the shape even if no rows follow. */
 static void
-receive_description(StringInfo msg, ClusterResult *result)
+receive_description(StringInfo msg, ClusterRequest *request, ClusterResult *result)
 {
 	int			ncols = pq_getmsgint(msg, 2);
 
-	if (!result->desc || result->desc->natts != ncols)
-		ereport(ERROR,
-				(errcode(ERRCODE_DATATYPE_MISMATCH),
-				 errmsg("cluster query result does not match the expected row type")));
-	for (int i = 0; i < ncols; i++)
+	if (request->describe)
+		result->desc = CreateTemplateTupleDesc(ncols);
+	else
 	{
-		Oid			type = pq_getmsgint(msg, 4);
-		int32		typmod = pq_getmsgint(msg, 4);
-		Form_pg_attribute att = TupleDescAttr(result->desc, i);
-
-		if (att->attisdropped || att->atttypid != type ||
-			(att->atttypmod >= 0 && att->atttypmod != typmod))
+		if (!result->desc || result->desc->natts != ncols)
 			ereport(ERROR,
 					(errcode(ERRCODE_DATATYPE_MISMATCH),
-					 errmsg("cluster query result does not match the expected row type"),
-					 errdetail("Column %d has an unexpected type.", i + 1)));
+					 errmsg("cluster query result does not match the expected row type")));
+		result->described = true;
+	}
+
+	for (int i = 0; i < ncols; i++)
+	{
+		const char *name = pq_getmsgrawstring(msg);
+		Oid			type = pq_getmsgint(msg, 4);
+		int32		typmod = pq_getmsgint(msg, 4);
+		Oid			coll = pq_getmsgint(msg, 4);
+
+		if (request->describe)
+		{
+			TupleDescInitEntry(result->desc, i + 1, name, type, typmod, 0);
+			TupleDescInitEntryCollation(result->desc, i + 1, coll);
+		}
+		else
+		{
+			Form_pg_attribute att = TupleDescAttr(result->desc, i);
+
+			/* Cached table references must still denote the same columns. */
+			if (att->attisdropped || att->atttypid != type ||
+				(att->atttypmod >= 0 && att->atttypmod != typmod) ||
+				(request->function == F_PG_CLUSTER_TABLE &&
+				 (strcmp(NameStr(att->attname), name) != 0 ||
+				  att->atttypmod != typmod || att->attcollation != coll)))
+				ereport(ERROR,
+						(errcode(ERRCODE_DATATYPE_MISMATCH),
+						 errmsg("cluster query result does not match the expected row type"),
+						 errdetail("Column %d has an unexpected name or type.", i + 1)));
+		}
 	}
 	pq_getmsgend(msg);
-	result->described = true;
 }
 
 /*
@@ -276,7 +330,7 @@ receive_cluster_result(shm_mq_handle *queue, ClusterRequest *request,
 		switch (pq_getmsgbyte(&msg))
 		{
 			case CLUSTER_DESC:
-				receive_description(&msg, result);
+				receive_description(&msg, request, result);
 				break;
 			case CLUSTER_TUPLE:
 				receive_row(&msg, result);
@@ -361,6 +415,11 @@ run_cluster_request(ClusterRequest *request, const char *database,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("cluster calls require a client session on a primary server")));
 	check_cluster_access(request->function);
+	if (request->function == F_PG_CLUSTER_TABLE && IsolationUsesXactSnapshot())
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cross-database tables require read committed isolation"),
+				 errhint("Use pg_cluster_query to run a separate query with its own snapshot.")));
 	request->row_security = row_security;
 	if (request->function != F_PG_CLUSTER_EXEC || request->lock_timeout < 0)
 		request->lock_timeout = LockTimeout > 0 ? LockTimeout : -1;
@@ -454,6 +513,30 @@ pg_cluster_exec(PG_FUNCTION_ARGS)
 	PG_RETURN_TEXT_P(cstring_to_text(result.tag));
 }
 
+static void
+cluster_table_names(ClusterRequest *request, const char *schema, const char *rel)
+{
+	if (strlen(schema) >= NAMEDATALEN || strlen(rel) >= NAMEDATALEN)
+		ereport(ERROR,
+				(errcode(ERRCODE_NAME_TOO_LONG),
+				 errmsg("schema or relation name too long")));
+	namestrcpy(&request->schema, schema);
+	namestrcpy(&request->relation, rel);
+	request->function = F_PG_CLUSTER_TABLE;
+}
+
+TupleDesc
+DescribeClusterTable(const RangeVar *relation)
+{
+	ClusterRequest request = {0};
+	ClusterResult result = {0};
+
+	cluster_table_names(&request, relation->schemaname, relation->relname);
+	request.describe = true;
+	run_cluster_request(&request, relation->catalogname, "", &result);
+	return result.desc;
+}
+
 static Datum
 cluster_rows(FunctionCallInfo fcinfo, ClusterRequest *request, const char *query)
 {
@@ -474,6 +557,36 @@ pg_cluster_query(PG_FUNCTION_ARGS)
 
 	request.function = F_PG_CLUSTER_QUERY;
 	return cluster_rows(fcinfo, &request, text_to_cstring(PG_GETARG_TEXT_PP(1)));
+}
+
+Datum
+pg_cluster_table(PG_FUNCTION_ARGS)
+{
+	ClusterRequest request = {0};
+
+	cluster_table_names(&request, text_to_cstring(PG_GETARG_TEXT_PP(1)),
+						text_to_cstring(PG_GETARG_TEXT_PP(2)));
+	return cluster_rows(fcinfo, &request, "");
+}
+
+/*
+ * Describe a table using only catalog lookups.  In particular, planning a
+ * SELECT ... LIMIT 0 could execute user-defined functions during parsing
+ * of the caller's statement.  The scan itself goes through the normal
+ * rewriter and executor, including row security.
+ */
+static void
+describe_cluster_table(ClusterRequest *request)
+{
+	RangeVar   *rv;
+	Relation	rel;
+
+	rv = makeRangeVar(NameStr(request->schema), NameStr(request->relation), -1);
+	rel = table_openrv(rv, AccessShareLock);
+	if (pg_class_aclcheck(RelationGetRelid(rel), GetUserId(), ACL_SELECT) != ACLCHECK_OK)
+		aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_TABLE, rv->relname);
+	send_cluster_description(RelationGetDescr(rel), true);
+	table_close(rel, AccessShareLock);
 }
 
 /* Never let a concurrent index operation wait for its caller's snapshot. */
@@ -529,6 +642,10 @@ execute_cluster_query(ClusterRequest *request, QueryCompletion *qc)
 	bool		need_snapshot;
 
 	oldcontext = MemoryContextSwitchTo(MessageContext);
+	if (request->function == F_PG_CLUSTER_TABLE)
+		sql = psprintf("SELECT * FROM %s",
+					   quote_qualified_identifier(NameStr(request->schema),
+												  NameStr(request->relation)));
 	debug_query_string = sql;
 	pgstat_report_activity(STATE_RUNNING, sql);
 	statements = pg_parse_query(sql);
@@ -564,7 +681,7 @@ execute_cluster_query(ClusterRequest *request, QueryCompletion *qc)
 	PortalStart(portal, NULL, 0, InvalidSnapshot);
 	if (rows)
 	{
-		send_cluster_description(portal->tupDesc);
+		send_cluster_description(portal->tupDesc, request->function == F_PG_CLUSTER_TABLE);
 		receiver.mydest = DestTupleQueue;
 		receiver.receiveSlot = send_cluster_row;
 	}
@@ -624,8 +741,13 @@ ClusterWorkerMain(Datum main_arg)
 	check_cluster_access(request->function);
 
 	InitializeQueryCompletion(&qc);
-	execute_cluster_query(request, &qc);
-
+	if (request->describe)
+	{
+		describe_cluster_table(request);
+		SetQueryCompletion(&qc, CMDTAG_SELECT, 0);
+	}
+	else
+		execute_cluster_query(request, &qc);
 	/* Match finish_xact_command, including synchronous commit semantics. */
 	if (get_timeout_active(STATEMENT_TIMEOUT))
 		disable_timeout(STATEMENT_TIMEOUT, false);

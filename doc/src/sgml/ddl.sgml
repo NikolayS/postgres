@@ -3490,9 +3490,37 @@ CREATE SCHEMA myschema;
 <synopsis>
 <replaceable>database</replaceable><literal>.</literal><replaceable>schema</replaceable><literal>.</literal><replaceable>table</replaceable>
 </synopsis>
-    can be used too, but at present this is just for pro forma
-    compliance with the SQL standard.  If you write a database name,
-    it must be the same as the database you are connected to.
+    names a local object if the database is the current database.
+    In a <literal>FROM</literal> clause it can also read a relation
+    in another database of the same cluster, subject to the privileges
+    and restrictions of <link linkend="functions-admin-cluster"><function>pg_cluster_table</function></link>.
+    For example, from a database other than <literal>inventory</literal>:
+<programlisting>
+SELECT p.id, p.descr FROM inventory.public.part AS p WHERE p.id = 1;
+</programlisting>
+    The parser starts a worker to determine the columns, including for
+    <command>PREPARE</command> or <command>EXPLAIN</command>.  Execution
+    starts another worker to read the whole relation.  Each scan takes
+    an independent snapshot.  Cross-database table references are
+    rejected at <literal>REPEATABLE READ</literal> and
+    <literal>SERIALIZABLE</literal> isolation.  Filtering, joins, sorting and limits are
+    local.  For a single target snapshot or to avoid transferring
+    unwanted rows, put the complete query in
+    <function>pg_cluster_query</function>.
+   </para>
+
+   <para>
+    All columns must have supported types and use their default
+    collation or <literal>C</literal>.  The default collation is
+    interpreted in the calling database.  The scan does not expose
+    system columns, support <literal>ONLY</literal> or row locking,
+    or allow the remote relation as a modification target.
+    Stored views use a function call with an explicit column definition
+    list.  There is no cross-database dependency.  Each execution
+    resolves the names again and checks the column definitions, so a
+    changed definition can require recreating a view or preparing a new
+    statement.  A replacement relation with the same name and matching
+    columns is read in place of the original.
    </para>
 
    <para>

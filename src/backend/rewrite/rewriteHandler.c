@@ -42,6 +42,7 @@
 #include "rewrite/rowsecurity.h"
 #include "tcop/tcopprot.h"
 #include "utils/builtins.h"
+#include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 
@@ -1963,6 +1964,16 @@ markQueryForLocking(Query *qry, Node *jtnode,
 			/* FOR UPDATE/SHARE of subquery is propagated to subquery's rels */
 			markQueryForLocking(rte->subquery, (Node *) rte->subquery->jointree,
 								strength, waitPolicy, true);
+		}
+		else if (rte->rtekind == RTE_FUNCTION)
+		{
+			/* A stored view can hide a cross-database table from the parser. */
+			foreach_node(RangeTblFunction, func, rte->functions)
+				if (IsA(func->funcexpr, FuncExpr) &&
+					((FuncExpr *) func->funcexpr)->funcid == F_PG_CLUSTER_TABLE)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("row locking is not supported for cross-database tables")));
 		}
 		/* other RTE types are unaffected by FOR UPDATE */
 	}

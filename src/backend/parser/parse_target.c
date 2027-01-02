@@ -17,7 +17,6 @@
 #include "catalog/namespace.h"
 #include "catalog/pg_type.h"
 #include "funcapi.h"
-#include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "parser/parse_coerce.h"
@@ -1163,7 +1162,6 @@ ExpandColumnRefStar(ParseState *pstate, ColumnRef *cref,
 		enum
 		{
 			CRSERR_NO_RTE,
-			CRSERR_WRONG_DB,
 			CRSERR_TOO_MANY
 		}			crserr = CRSERR_NO_RTE;
 
@@ -1199,19 +1197,10 @@ ExpandColumnRefStar(ParseState *pstate, ColumnRef *cref,
 				{
 					char	   *catname = strVal(linitial(fields));
 
-					/*
-					 * We check the catalog name and then ignore it.
-					 */
-					if (strcmp(catname, get_database_name(MyDatabaseId)) != 0)
-					{
-						crserr = CRSERR_WRONG_DB;
-						break;
-					}
 					nspname = strVal(lsecond(fields));
 					relname = strVal(lthird(fields));
-					nsitem = refnameNamespaceItem(pstate, nspname, relname,
-												  cref->location,
-												  &levels_up);
+					nsitem = refnameNamespaceItemExt(pstate, catname, nspname,
+													 relname, cref->location, &levels_up);
 					break;
 				}
 			default:
@@ -1256,13 +1245,6 @@ ExpandColumnRefStar(ParseState *pstate, ColumnRef *cref,
 				case CRSERR_NO_RTE:
 					errorMissingRTE(pstate, makeRangeVar(nspname, relname,
 														 cref->location));
-					break;
-				case CRSERR_WRONG_DB:
-					ereport(ERROR,
-							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-							 errmsg("cross-database references are not implemented: %s",
-									NameListToString(cref->fields)),
-							 parser_errposition(pstate, cref->location)));
 					break;
 				case CRSERR_TOO_MANY:
 					ereport(ERROR,
