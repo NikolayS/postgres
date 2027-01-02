@@ -2,6 +2,7 @@
 
 backend_sources += files(
   'backend_startup.c',
+  'clusterquery.c',
   'cmdtag.c',
   'dest.c',
   'fastpath.c',

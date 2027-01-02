@@ -1034,6 +1034,27 @@ pg_plan_queries(List *querytrees, const char *query_string, int cursorOptions,
 }
 
 
+/* Apply log_statement and log_statement_max_length to a parsed query. */
+bool
+LogSimpleQuery(const char *query_string, List *parsetree_list)
+{
+	if (check_log_statement(parsetree_list))
+	{
+		char	   *truncated_stmt = truncate_query_log(query_string);
+
+		ereport(LOG,
+				(errmsg("statement: %s",
+						(truncated_stmt != NULL) ? truncated_stmt : query_string),
+				 errhidestmt(true),
+				 errdetail_execute(parsetree_list)));
+
+		if (truncated_stmt != NULL)
+			pfree(truncated_stmt);
+		return true;
+	}
+	return false;
+}
+
 /*
  * exec_simple_query
  *
@@ -1096,20 +1117,7 @@ exec_simple_query(const char *query_string)
 	parsetree_list = pg_parse_query(query_string);
 
 	/* Log immediately if dictated by log_statement */
-	if (check_log_statement(parsetree_list))
-	{
-		char	   *truncated_stmt = truncate_query_log(query_string);
-
-		ereport(LOG,
-				(errmsg("statement: %s",
-						(truncated_stmt != NULL) ? truncated_stmt : query_string),
-				 errhidestmt(true),
-				 errdetail_execute(parsetree_list)));
-		was_logged = true;
-
-		if (truncated_stmt != NULL)
-			pfree(truncated_stmt);
-	}
+	was_logged = LogSimpleQuery(query_string, parsetree_list);
 
 	/*
 	 * Switch back to transaction context to enter the loop.

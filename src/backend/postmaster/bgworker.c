@@ -32,6 +32,7 @@
 #include "storage/procsignal.h"
 #include "storage/shmem.h"
 #include "storage/subsystems.h"
+#include "tcop/clusterquery.h"
 #include "tcop/tcopprot.h"
 #include "utils/ascii.h"
 #include "utils/memutils.h"
@@ -142,6 +143,10 @@ static const struct
 	{
 		.fn_name = "ParallelApplyWorkerMain",
 		.fn_addr = ParallelApplyWorkerMain
+	},
+	{
+		.fn_name = "ClusterWorkerMain",
+		.fn_addr = ClusterWorkerMain
 	},
 	{
 		.fn_name = "ParallelWorkerMain",

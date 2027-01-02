@@ -12792,4 +12792,18 @@
   proname => 'hashoid8extended', prorettype => 'int8',
   proargtypes => 'oid8 int8', prosrc => 'hashoid8extended' },
 
+# One-shot sessions in the same cluster
+{ oid => '8607', descr => 'run a query in a separate session in this cluster',
+  proname => 'pg_cluster_query', prorows => '1000', proretset => 't',
+  provolatile => 'v', proparallel => 'u', prorettype => 'record',
+  proargtypes => 'text text', proargnames => '{database,query}',
+  prosrc => 'pg_cluster_query', proacl => '{POSTGRES=X}' },
+{ oid => '8608', descr => 'run a command in a separate session in this cluster',
+  proname => 'pg_cluster_exec', proisstrict => 'f', provolatile => 'v',
+  proparallel => 'u', prorettype => 'text',
+  proargtypes => 'text text text text',
+  proargnames => '{database,command,lock_timeout,statement_timeout}',
+  proargdefaults => '{NULL,NULL}', prosrc => 'pg_cluster_exec',
+  proacl => '{POSTGRES=X}' },
+
 ]
