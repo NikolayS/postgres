@@ -1362,8 +1362,8 @@ typedef struct RangeTblFunction
 	/* OID list of column collation OIDs */
 	List	   *funccolcollations pg_node_attr(query_jumble_ignore);
 
-	/* Optional parse-time row estimate.  Do not persist it in views. */
-	Cardinality funcestimatedrows pg_node_attr(equal_ignore, query_jumble_ignore, read_write_ignore, read_as(0));
+	/* Optional parse-time row estimate, discarded when reusing stored rules. */
+	Cardinality funcestimatedrows pg_node_attr(equal_ignore, query_jumble_ignore);
 
 	/* This is set during planning for use by the executor: */
 	/* PARAM_EXEC Param IDs affecting this func */

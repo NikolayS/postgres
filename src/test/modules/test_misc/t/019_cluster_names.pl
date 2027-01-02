@@ -87,6 +87,11 @@ like(
 	qr/rows=73 /,
 	'use the target row estimate');
 
+$node->safe_psql('postgres',
+	'CREATE VIEW saved_estimate AS SELECT * FROM inventory.public.estimated');
+like($node->safe_psql('postgres', 'EXPLAIN SELECT * FROM saved_estimate'),
+	qr/rows=1000 /, 'a stored view discards the parse-time table estimate');
+
 # pg_dump must preserve original names as well as view aliases.
 $node->safe_psql(
 	'postgres', q{
