@@ -35,13 +35,16 @@
   <para>
    When connecting to the database server, a client must specify the
    database name in its connection request.
-   It is not possible to access more than one database per
-   connection. However, clients can open multiple connections to
-   the same database, or different databases.
+   Each connection has a single current database.  Clients can open
+   multiple connections to the same database or different databases.
    Database-level security has two components: access control
    (see <xref linkend="auth-pg-hba-conf"/>), managed at the
    connection level, and authorization control
    (see <xref linkend="ddl-priv"/>), managed via the grant system.
+   Within one cluster, an authorized session can start a worker in a
+   different database to run one statement.  This requires separate
+   grants and does not perform client authentication again
+   (see <xref linkend="functions-admin-cluster"/>).
    Foreign data wrappers (see <xref linkend="postgres-fdw"/>)
    allow for objects within one database to act as proxies for objects in
    other database or clusters.

@@ -393,8 +393,11 @@ receive_cluster_result(shm_mq_handle *queue, ClusterRequest *request,
 		ereport(ERROR,
 				(errcode(request->function == F_PG_CLUSTER_EXEC ?
 						 ERRCODE_TRANSACTION_RESOLUTION_UNKNOWN : ERRCODE_CONNECTION_FAILURE),
-				 errmsg("cluster query worker exited without reporting completion"),
-				 errhint("Check the outcome in the target database before retrying.")));
+				 errmsg("cluster query worker for database \"%s\" exited without reporting completion",
+						database),
+				 request->function == F_PG_CLUSTER_EXEC ?
+				 errhint("Check the outcome in the target database before retrying.") :
+				 errhint("See the server log for details.")));
 }
 
 /* Release a worker even if the caller is terminated while waiting. */

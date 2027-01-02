@@ -3384,9 +3384,11 @@ SELECT * FROM information WHERE group_id = 2 FOR UPDATE;
   <para>
    A <productname>PostgreSQL</productname> database cluster contains
    one or more named databases.  Roles and a few other object types are
-   shared across the entire cluster.  A client connection to the server
-   can only access data in a single database, the one specified in the
-   connection request.
+   shared across the entire cluster.  A client connection belongs to
+   the database specified in the connection request.  With appropriate
+   privileges, a session can also ask a separate worker to access data
+   in another database of the cluster (see
+   <xref linkend="functions-admin-cluster"/>).
   </para>
 
   <note>

@@ -66,6 +66,26 @@ like(
 	qr/cluster query worker for database "target"/,
 	'worker error context identifies the database');
 
+# Check startup errors before the target can run the command.
+$node->safe_psql('postgres', 'ALTER DATABASE target ALLOW_CONNECTIONS false');
+check_error(
+	q{SELECT * FROM pg_cluster_query('target', 'SELECT 1') AS t(i int)},
+	'55000', 'respect a database closed to connections');
+$node->safe_psql('postgres', 'ALTER DATABASE target ALLOW_CONNECTIONS true');
+
+# A successful PortalRun does not imply a successful commit.
+$node->safe_psql(
+	'target', q{
+CREATE TABLE parents (id int PRIMARY KEY);
+CREATE TABLE children (id int REFERENCES parents DEFERRABLE INITIALLY DEFERRED)}
+);
+check_error(
+	q{SELECT pg_cluster_exec('target', 'INSERT INTO public.children VALUES (1)')},
+	'23503',
+	'propagate a failure during commit');
+is($node->safe_psql('target', 'SELECT count(*) FROM children'),
+	'0', 'failed commit left no row');
+
 # Resolve and measure the index in the target, where its OID is meaningful.
 my $index = q{
 SELECT indexrelid, pg_relation_size(indexrelid), indisvalid
@@ -277,5 +297,36 @@ $locker->quit;
 $caller->quit;
 is($node->safe_psql('target', 'SELECT count(*) FROM items'),
 	'3', 'failed commands made no changes');
+
+# Interrupt acknowledgement after the local commit.  The caller must
+# distinguish an unknown outcome from successful synchronous replication.
+$node->stop;
+$node->append_conf(
+	'postgresql.conf', q{
+wal_level = replica
+max_wal_senders = 2
+synchronous_commit = on
+synchronous_standby_names = 'absent'
+});
+$node->start;
+my $sync_caller = $node->background_psql('postgres', on_error_stop => 0);
+$sync_caller->query_until(
+	qr/starting/, q{
+\echo starting
+SELECT pg_cluster_exec('target', 'INSERT INTO public.items (id) VALUES (99)');
+});
+my $sync_waiter = q{FROM pg_stat_activity
+ WHERE backend_type = 'cluster query worker' AND wait_event = 'SyncRep'};
+$node->poll_query_until('postgres', "SELECT count(*) = 1 $sync_waiter")
+  or die 'worker did not wait for synchronous replication';
+is( $node->safe_psql(
+		'postgres', "SELECT pg_terminate_backend(pid) $sync_waiter"),
+	't',
+	'interrupt synchronous replication wait');
+is($sync_caller->query(q{\echo :SQLSTATE}),
+	'08007', 'absence of a commit acknowledgement means unknown outcome');
+$sync_caller->quit;
+is($node->safe_psql('target', 'SELECT count(*) FROM items WHERE id = 99'),
+	'1', 'the local commit survived the interruption');
 
 done_testing();
