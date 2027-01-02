@@ -11,7 +11,13 @@ use Test::More;
 
 my $node = PostgreSQL::Test::Cluster->new('node');
 $node->init(auth_extra => [ '--create-role' => 'regress_cluster' ]);
-$node->append_conf('postgresql.conf', "log_statement = 'mod'");
+$node->append_conf(
+	'postgresql.conf', q{
+log_statement = 'mod'
+max_worker_processes = 1
+max_logical_replication_workers = 0
+max_parallel_workers = 0
+});
 $node->start;
 
 my @login = ('--username' => 'regress_cluster');
@@ -43,6 +49,22 @@ CREATE INDEX items_idx ON items (id);
 ALTER TABLE items ENABLE ROW LEVEL SECURITY;
 CREATE POLICY own_rows ON items USING (owner = CURRENT_USER);
 });
+
+is( $node->safe_psql(
+		'postgres', q{
+SELECT * FROM pg_cluster_query('postgres',
+    $$SELECT current_setting('lock_timeout')$$) AS t(s text);
+SELECT * FROM pg_cluster_query('target',
+    $$SELECT current_setting('lock_timeout')$$) AS t(s text)}),
+	"30s\n0",
+	'default lock timeout bounds self calls only');
+my ($ret, $out, $err) = $node->psql(
+	'postgres', q{
+SELECT * FROM pg_cluster_query('target', 'SELECT 1/0') AS t(i int)});
+like(
+	$err,
+	qr/cluster query worker for database "target"/,
+	'worker error context identifies the database');
 
 # Resolve and measure the index in the target, where its OID is meaningful.
 my $index = q{
@@ -92,6 +114,15 @@ ROLLBACK;
 SELECT id FROM items;}),
 	"0\nINSERT 0 1\n2",
 	'worker cannot see uncommitted rows and commits independently');
+
+# Exercise every alignment of the end of the variable-length request.
+is( $node->safe_psql(
+		'postgres', q{
+SELECT sum(t.n) FROM generate_series(0, 7) i,
+ LATERAL pg_cluster_query('postgres', 'SELECT 1' || repeat(' ', i)) AS t(n int)}
+	),
+	'8',
+	'queue alignment does not depend on query length');
 
 # Exercise the queue with a single large value as well as multiple rows.
 is( $node->safe_psql(
@@ -232,12 +263,16 @@ SELECT EXISTS (SELECT FROM pg_locks
                  AND mode = 'RowExclusiveLock')};
 $node->poll_query_until('target', $waiting)
   or die 'worker did not wait for the table lock';
+my $probe =
+  q{SELECT * FROM pg_cluster_query('postgres', 'SELECT 1') AS t(n int)};
+check_error($probe, '53000', 'the only worker slot is busy');
 is($node->safe_psql('postgres', "SELECT pg_cancel_backend($pid)"),
 	't', 'cancel the caller');
 is($caller->query(q{\echo :SQLSTATE}), '57014',
 	'caller reports cancellation');
 is($node->safe_psql('target', $waiting),
 	'f', 'worker has stopped before cancellation is reported');
+is($node->safe_psql('postgres', $probe), '1', 'worker slot can be reused');
 $locker->quit;
 $caller->quit;
 is($node->safe_psql('target', 'SELECT count(*) FROM items'),

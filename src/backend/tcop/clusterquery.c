@@ -62,7 +62,7 @@
 
 #define CLUSTER_QUEUE_SIZE (64 * 1024)
 
-/* Followed by a query string and a MAXALIGN'd result queue. */
+/* Followed by a query string and a BUFFERALIGN'd result queue. */
 typedef struct ClusterRequest
 {
 	Oid			database;
@@ -169,6 +169,17 @@ check_cluster_attribute(Form_pg_attribute attr, bool table)
 		case UUIDOID:
 		case JSONOID:
 		case JSONBOID:
+		case INETOID:
+		case CIDROID:
+		case MACADDROID:
+		case MACADDR8OID:
+		case POINTOID:
+		case BOXOID:
+		case CIRCLEOID:
+		case LINEOID:
+		case LSEGOID:
+		case PATHOID:
+		case POLYGONOID:
 			break;
 		default:
 			ereport(ERROR,
@@ -310,7 +321,7 @@ receive_row(StringInfo msg, ClusterResult *result)
 
 static void
 receive_cluster_result(shm_mq_handle *queue, ClusterRequest *request,
-					   ClusterResult *result)
+					   const char *database, ClusterResult *result)
 {
 	MemoryContext msgcontext = AllocSetContextCreate(CurrentMemoryContext,
 													 "cluster query message",
@@ -342,11 +353,18 @@ receive_cluster_result(shm_mq_handle *queue, ClusterRequest *request,
 			case PqMsg_NoticeResponse:
 				{
 					ErrorData	edata;
+					char	   *context;
 
 					oldcontext = MemoryContextSwitchTo(msgcontext);
 					pq_parse_errornotice(&msg, &edata);
 					edata.elevel = Min(edata.elevel, ERROR);
 					edata.cursorpos = 0;
+					context = psprintf(_("cluster query worker for database \"%s\""),
+									   database);
+					if (edata.context)
+						edata.context = psprintf("%s\n%s", edata.context, context);
+					else
+						edata.context = context;
 					ThrowErrorData(&edata);
 					MemoryContextSwitchTo(oldcontext);
 					MemoryContextReset(msgcontext);
@@ -441,7 +459,8 @@ run_cluster_request(ClusterRequest *request, const char *database,
 				 errmsg("cluster calls require matching database encodings")));
 	ReleaseSysCache(dbtuple);
 
-	request->queue_offset = MAXALIGN(add_size(sizeof(ClusterRequest), len));
+	/* As in shm_toc_allocate, atomics in shm_mq can need more than MAXALIGN. */
+	request->queue_offset = BUFFERALIGN(add_size(sizeof(ClusterRequest), len));
 	seg = dsm_create(add_size(request->queue_offset, CLUSTER_QUEUE_SIZE), 0);
 	shared = dsm_segment_address(seg);
 	memcpy(shared, request, sizeof(ClusterRequest));
@@ -469,7 +488,7 @@ run_cluster_request(ClusterRequest *request, const char *database,
 					 errmsg("could not register cluster query worker"),
 					 errhint("You might need to increase \"max_worker_processes\".")));
 		shm_mq_set_handle(state->queue, state->handle);
-		receive_cluster_result(state->queue, request, result);
+		receive_cluster_result(state->queue, request, database, result);
 		WaitForBackgroundWorkerShutdown(state->handle);
 	}
 	PG_END_ENSURE_ERROR_CLEANUP(stop_cluster_worker, PointerGetDatum(state));
@@ -606,8 +625,10 @@ cluster_command_allowed(Node *stmt, bool self)
 		if (reindex->kind != REINDEX_OBJECT_INDEX)
 			return false;
 		foreach_node(DefElem, option, reindex->params)
+		{
 			if (strcmp(option->defname, "concurrently") == 0)
-			concurrent = defGetBoolean(option);
+				concurrent = defGetBoolean(option);
+		}
 	}
 	else if (IsA(stmt, DropStmt) && ((DropStmt *) stmt)->removeType == OBJECT_INDEX)
 		concurrent = ((DropStmt *) stmt)->concurrent;
@@ -713,11 +734,13 @@ ClusterWorkerMain(Datum main_arg)
 	BackgroundWorkerUnblockSignals();
 
 	/*
-	 * A lock wait here can involve the caller, which waits on the queue
-	 * outside the deadlock detector.  Bound waits even during startup.
-	 * Explicit server, database and role settings take precedence.
+	 * A self-call can wait for a lock held by the caller, outside the
+	 * deadlock detector.  Bound waits by default in that case.  Leave sibling
+	 * databases' defaults alone: in particular, a concurrent reindex may
+	 * legitimately wait a long time for old snapshots.
 	 */
-	SetConfigOption("lock_timeout", "30s", PGC_USERSET, PGC_S_DYNAMIC_DEFAULT);
+	if (request->self)
+		SetConfigOption("lock_timeout", "30s", PGC_USERSET, PGC_S_DYNAMIC_DEFAULT);
 	BackgroundWorkerInitializeConnectionByOid(request->database, request->role, 0);
 	MessageContext = AllocSetContextCreate(TopMemoryContext,
 										   "MessageContext", ALLOCSET_DEFAULT_SIZES);

@@ -2580,7 +2580,7 @@ SELECT * FROM pg_cluster_query('inventory',
        snapshot, so the function rejects it.
 <programlisting>
 SELECT pg_cluster_exec('inventory',
-    'REINDEX INDEX CONCURRENTLY public.part_idx', '5s', '30min');
+    'REINDEX INDEX CONCURRENTLY public.part_idx', NULL, '30min');
 </programlisting>
       </para>
      </listitem>
@@ -2623,8 +2623,10 @@ GRANT EXECUTE ON FUNCTION pg_cluster_table(text, text, text) TO analyst;
     security-restricted operation or from another worker are rejected.
     The worker starts with the target's database and role settings and
     a <varname>search_path</varname> of <literal>pg_catalog</literal>.
-    The worker's default <varname>lock_timeout</varname> is 30 seconds.
-    Explicit server, database and role settings take precedence.  A
+    For calls to the current database the worker defaults to a
+    <varname>lock_timeout</varname> of 30 seconds.  Calls to another
+    database keep the target's default.  Explicit server, database and
+    role settings take precedence.  A
     nonzero <varname>lock_timeout</varname> in the calling session
     overrides these settings, as does an explicit timeout argument.
     If <varname>row_security</varname> is off in the calling session,
@@ -2648,11 +2650,15 @@ GRANT EXECUTE ON FUNCTION pg_cluster_table(text, text, text) TO analyst;
     cannot see the caller's uncommitted changes or temporary tables.
     Rolling back the caller cannot undo a committed command.  The caller
     waits for the worker and requests termination on error or cancellation.
-    If communication fails around commit, check the target before retrying.
-    Concurrent index maintenance can leave an invalid index on failure.
+    A command can commit even if the caller sees a cancellation,
+    timeout or communication failure.  Check the target before retrying.
+    Concurrent index maintenance can spend considerable time waiting for
+    old snapshots.  A timeout can interrupt it and leave an invalid index.
     Avoid holding locks the worker will need.  The deadlock detector
-    cannot see a wait for the worker's output.  Set a timeout in the
-    calling session to bound the entire operation.
+    cannot see a wait for the worker's output.  For example, simultaneous
+    concurrent reindex operations in opposite directions can wait for
+    each other's callers.  Set an appropriate timeout in the calling
+    session to bound the entire operation.
    </para>
 
    <para>
@@ -2660,7 +2666,7 @@ GRANT EXECUTE ON FUNCTION pg_cluster_table(text, text, text) TO analyst;
     files.  Supported types include built-in integers, floating-point
     types, <type>numeric</type>, <type>boolean</type>, character types,
     <type>bytea</type>, date and time types, <type>uuid</type>,
-    <type>json</type>, <type>jsonb</type>, common catalog types and
+    <type>json</type>, <type>jsonb</type>, network addresses, geometric types, common catalog types and
     selected built-in arrays.  User-defined types, domains and composite
     columns are unsupported.  An object identifier returned by the
     worker is a number from the target database.  Functions applied to
