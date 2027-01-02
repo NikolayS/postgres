@@ -31,6 +31,7 @@
 #include "parser/parsetree.h"
 #include "storage/lmgr.h"
 #include "utils/builtins.h"
+#include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/syscache.h"
 #include "utils/varlena.h"
@@ -168,8 +169,11 @@ refnameNamespaceItemExt(ParseState *pstate,
 		 * match a schema name the user hasn't got access to.
 		 */
 		namespaceId = LookupNamespaceNoError(schemaname);
-		if (OidIsValid(namespaceId))
-			relId = get_relname_relid(refname, namespaceId);
+		if (!OidIsValid(namespaceId))
+			return NULL;
+		relId = get_relname_relid(refname, namespaceId);
+		if (!OidIsValid(relId))
+			return NULL;
 	}
 
 	while (pstate != NULL)
@@ -282,7 +286,7 @@ scanNameSpaceForRelation(ParseState *pstate, Oid relid,
 		{
 			RangeVar   *r = nsitem->p_cluster_table;
 
-			if ((catalogname && strcmp(catalogname, r->catalogname) != 0) ||
+			if (!catalogname || strcmp(catalogname, r->catalogname) != 0 ||
 				strcmp(schemaname, r->schemaname) != 0 ||
 				strcmp(refname, r->relname) != 0)
 				continue;
@@ -1217,6 +1221,26 @@ markRTEForSelectPriv(ParseState *pstate, int rtindex, AttrNumber col)
 			 * join input columns will also be referenced in the join's qual
 			 * clause, and will get marked for select privilege there.
 			 */
+		}
+	}
+	else if (rte->rtekind == RTE_FUNCTION &&
+			 rtindex <= list_length(pstate->p_cluster_columns))
+	{
+		ArrayExpr  *mask = list_nth(pstate->p_cluster_columns, rtindex - 1);
+
+		/*
+		 * Use the original references, before the planner removes unused
+		 * expressions.  The target parser will check column privileges.
+		 */
+		if (mask)
+		{
+			if (col == InvalidAttrNumber)
+			{
+				foreach_node(Const, flag, mask->elements)
+					flag->constvalue = BoolGetDatum(true);
+			}
+			else
+				list_nth_node(Const, mask->elements, col - 1)->constvalue = BoolGetDatum(true);
 		}
 	}
 	/* other RTE types don't require privilege marking */
@@ -2710,6 +2734,21 @@ addRangeTableEntryForGroup(ParseState *pstate,
 }
 
 
+/* Keep direct function scans and scans in stored views consistent. */
+void
+checkFunctionLocking(RangeTblEntry *rte)
+{
+	Assert(rte->rtekind == RTE_FUNCTION);
+	foreach_node(RangeTblFunction, func, rte->functions)
+	{
+		if (IsA(func->funcexpr, FuncExpr) &&
+			((FuncExpr *) func->funcexpr)->funcid == F_PG_CLUSTER_TABLE)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("row locking is not supported for cross-database tables")));
+	}
+}
+
 /*
  * Has the specified refname been selected FOR UPDATE/FOR SHARE?
  *
@@ -3759,10 +3798,23 @@ attnumCollationId(Relation rd, int attid)
  * produce a helpful message.
  */
 void
-errorMissingRTE(ParseState *pstate, RangeVar *relation)
+errorMissingRTE(ParseState *pstate, ColumnRef *cref)
 {
+	List	   *names = list_copy_head(cref->fields, list_length(cref->fields) - 1);
+	RangeVar   *relation = makeRangeVarFromNameList(names);
 	RangeTblEntry *rte;
 	const char *badAlias = NULL;
+
+	relation->location = cref->location;
+
+	/* Looking for a local alias here could suggest an unrelated table. */
+	if (relation->catalogname &&
+		strcmp(relation->catalogname, get_database_name(MyDatabaseId)) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_TABLE),
+				 errmsg("missing FROM-clause entry for table %s",
+						NameListToQuotedString(names)),
+				 parser_errposition(pstate, cref->location)));
 
 	/*
 	 * Check to see if there are any potential matches in the query's

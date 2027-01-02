@@ -3527,6 +3527,9 @@ transformLockingClause(ParseState *pstate, Query *qry, LockingClause *lc,
 					transformLockingClause(pstate, rte->subquery,
 										   allrels, true);
 					break;
+				case RTE_FUNCTION:
+					checkFunctionLocking(rte);
+					break;
 				default:
 					/* ignore all other RTE kinds */
 					break;

@@ -12808,7 +12808,9 @@
 { oid => '8609', descr => 'read a table in another database in this cluster',
   proname => 'pg_cluster_table', prorows => '1000', proretset => 't',
   provolatile => 'v', proparallel => 'u', prorettype => 'record',
-  proargtypes => 'text text text', proargnames => '{database,schema,relation}',
-  prosrc => 'pg_cluster_table', proacl => '{POSTGRES=X}' },
+  proisstrict => 'f', proargtypes => 'text text text _bool',
+  proargnames => '{database,schema,relation,column_mask}',
+  prosrc => 'pg_cluster_table',
+  proacl => '{POSTGRES=X}' },
 
 ]

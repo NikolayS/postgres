@@ -1243,8 +1243,7 @@ ExpandColumnRefStar(ParseState *pstate, ColumnRef *cref,
 			switch (crserr)
 			{
 				case CRSERR_NO_RTE:
-					errorMissingRTE(pstate, makeRangeVar(nspname, relname,
-														 cref->location));
+					errorMissingRTE(pstate, cref);
 					break;
 				case CRSERR_TOO_MANY:
 					ereport(ERROR,

@@ -34,11 +34,13 @@ ALTER TABLE payload ALTER COLUMN s SET STORAGE EXTERNAL;
 INSERT INTO payload VALUES (repeat('abcdef', 50000), ARRAY[1, 2, 3]);
 CREATE TYPE mood AS ENUM ('happy');
 CREATE TABLE custom (m mood);
+CREATE TABLE estimated AS SELECT n id FROM generate_series(1, 73) n;
+ANALYZE estimated;
 });
 
 is( $node->safe_psql(
 		'postgres', q{
-SELECT p.descr, inventory.public.part.descr, public.part.id
+SELECT p.descr, inventory.public.part.descr, part.id
 FROM postgres.public.part AS p
 JOIN inventory.public.part ON p.id = part.id}),
 	'local|remote|1',
@@ -65,6 +67,20 @@ JOIN inventory.pg_catalog.pg_index i ON i.indexrelid = c.oid
 WHERE c.relname = 'part_idx'}),
 	'part_idx',
 	'join two catalogs in a different database');
+
+is( $node->safe_psql(
+		'postgres', q{
+SELECT public.part.descr, inventory.public.part.descr
+FROM postgres.public.part JOIN inventory.public.part
+ON postgres.public.part.id = inventory.public.part.id}),
+	'local|remote',
+	'same unaliased table name in two databases');
+
+like(
+	$node->safe_psql(
+		'postgres', 'EXPLAIN SELECT * FROM inventory.public.estimated'),
+	qr/rows=73 /,
+	'use the target row estimate');
 
 # pg_dump must preserve original names as well as view aliases.
 $node->safe_psql(
@@ -104,22 +120,68 @@ for my $sql (
 check_error('SELECT * FROM inventory.public.part AS p WHERE part.id = 1',
 	'42P01');
 
+check_error('SELECT inventory.public.part.id FROM postgres.public.part',
+	'42P01');
+check_error('SELECT inventory.public.part.* FROM postgres.public.part',
+	'42P01');
+check_error('SELECT public.part.id FROM inventory.public.part', '42P01');
+check_error(
+	q{SELECT * FROM pg_cluster_table('inventory','public','part', NULL)
+ AS p(id int, descr varchar(16) COLLATE "C") FOR UPDATE}, '0A000');
+check_error(
+	q{SELECT * FROM pg_cluster_table('inventory','public','part',
+ ARRAY[true, NULL]) AS p(id int, descr varchar(16) COLLATE "C")}, '22023');
+
 # Neither describing nor scanning a table requires arbitrary SQL access.
 my @login = ('--username' => 'regress_reader');
 my $grant =
-  'GRANT EXECUTE ON FUNCTION pg_cluster_table(text,text,text) TO regress_reader';
+  'GRANT EXECUTE ON FUNCTION pg_cluster_table(text,text,text,boolean[]) TO regress_reader';
 my $sql = 'SELECT id FROM inventory.public.part';
 $node->safe_psql(
 	'inventory', q{
-GRANT SELECT ON part TO regress_reader;
+GRANT SELECT (id) ON part TO regress_reader;
 ALTER TABLE part ENABLE ROW LEVEL SECURITY;
 CREATE POLICY one_row ON part USING (id = 2);
 });
 $node->safe_psql('postgres', $grant);
 check_error($sql, '42501', @login);
+$node->safe_psql('postgres', 'GRANT SELECT ON parts TO regress_reader');
+check_error('SELECT * FROM parts', '42501', @login);
 $node->safe_psql('inventory', $grant);
 is($node->safe_psql('postgres', $sql, extra_params => \@login),
 	'2', 'table access honors target row security');
+
+check_error('SELECT * FROM inventory.public.part', '42501', @login);
+check_error('SELECT count(*) FROM inventory.public.part WHERE descr IS NULL',
+	'42501', @login);
+check_error('SELECT * FROM parts', '42501', @login);
+is( $node->safe_psql(
+		'postgres',
+		'SELECT count(*) FROM inventory.public.part',
+		extra_params => \@login),
+	'1',
+	'count with a single column grant');
+$node->safe_psql('inventory',
+	'GRANT SELECT (descr) ON part TO regress_reader');
+is( $node->safe_psql(
+		'postgres',
+		'SELECT k FROM parts',
+		extra_params => \@login),
+	'2',
+	'view applies the reader privileges and row security');
+check_error(
+	'CREATE MATERIALIZED VIEW mv AS SELECT * FROM inventory.public.part',
+	'42501');
+is( $node->safe_psql(
+		'postgres', q{
+SELECT (SELECT p.descr) FROM inventory.public.part AS p WHERE p.id = 1}),
+	'remote',
+	'correlated reference selects a target column');
+is( $node->safe_psql(
+		'postgres', q{
+SELECT row_to_json(p) FROM inventory.public.part AS p WHERE id = 1}),
+	'{"id":1,"descr":"remote"}',
+	'whole-row reference selects all columns');
 
 # A target rename cannot invalidate a plan in the other database.
 my $session = $node->background_psql('postgres', on_error_stop => 0);

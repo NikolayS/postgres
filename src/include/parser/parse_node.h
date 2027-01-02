@@ -115,6 +115,9 @@ typedef Node *(*CoerceParamHook) (ParseState *pstate, Param *param,
  * p_rteperminfos: list of RTEPermissionInfo containing an entry corresponding
  * to each RTE_RELATION entry in p_rtable.
  *
+ * p_cluster_columns: column selection arrays for cross-database tables,
+ * indexed like p_joinexprs.
+ *
  * p_joinexprs: list of JoinExpr nodes associated with p_rtable entries.
  * This is one-for-one with p_rtable, but contains NULLs for non-join
  * RTEs, and may be shorter than p_rtable if the last RTE(s) aren't joins.
@@ -192,6 +195,7 @@ struct ParseState
 	List	   *p_rtable;		/* range table so far */
 	List	   *p_rteperminfos; /* list of RTEPermissionInfo nodes for each
 								 * RTE_RELATION entry in rtable */
+	List	   *p_cluster_columns;	/* ArrayExprs for cross-database scans */
 	List	   *p_joinexprs;	/* JoinExprs for RTE_JOIN p_rtable entries */
 	List	   *p_nullingrels;	/* Bitmapsets showing nulling outer joins */
 	List	   *p_joinlist;		/* join items so far (will become FromExpr

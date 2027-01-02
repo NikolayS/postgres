@@ -408,6 +408,8 @@ transformClusterTable(ParseState *pstate, RangeVar *r)
 	List	   *args = NIL;
 	FuncExpr   *func;
 	RangeFunction *rangefunc = makeNode(RangeFunction);
+	ArrayExpr  *mask = makeNode(ArrayExpr);
+	float4		rows;
 	ParseNamespaceItem *nsitem;
 
 	if (!r->inh)
@@ -422,12 +424,13 @@ transformClusterTable(ParseState *pstate, RangeVar *r)
 				 parser_errposition(pstate, r->location)));
 
 	setup_parser_errposition_callback(&pcbstate, pstate, r->location);
-	tupdesc = DescribeClusterTable(r);
+	tupdesc = DescribeClusterTable(r, &rows);
 	cancel_parser_errposition_callback(&pcbstate);
 	for (int i = 0; i < tupdesc->natts; i++)
 	{
 		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
 
+		mask->elements = lappend(mask->elements, makeBoolConst(false, false));
 		coldefs = lappend(coldefs, makeColumnDef(NameStr(attr->attname),
 												 attr->atttypid, attr->atttypmod,
 												 attr->attcollation));
@@ -437,6 +440,10 @@ transformClusterTable(ParseState *pstate, RangeVar *r)
 	for (int i = 0; i < lengthof(names); i++)
 		args = lappend(args, makeConst(TEXTOID, -1, DEFAULT_COLLATION_OID, -1,
 									   CStringGetTextDatum(names[i]), false, false));
+	mask->array_typeid = BOOLARRAYOID;
+	mask->element_typeid = BOOLOID;
+	mask->location = -1;
+	args = lappend(args, mask);
 	func = makeFuncExpr(F_PG_CLUSTER_TABLE, RECORDOID, args,
 						InvalidOid, DEFAULT_COLLATION_OID, COERCE_EXPLICIT_CALL);
 	func->funcretset = true;
@@ -446,6 +453,12 @@ transformClusterTable(ParseState *pstate, RangeVar *r)
 										   list_make1(func), list_make1(coldefs),
 										   rangefunc, false, true);
 	nsitem->p_cluster_table = r;
+	linitial_node(RangeTblFunction, nsitem->p_rte->functions)->funcestimatedrows = rows;
+
+	/* markRTEForSelectPriv fills in the mask as columns are referenced. */
+	while (list_length(pstate->p_cluster_columns) < nsitem->p_rtindex - 1)
+		pstate->p_cluster_columns = lappend(pstate->p_cluster_columns, NULL);
+	pstate->p_cluster_columns = lappend(pstate->p_cluster_columns, mask);
 	return nsitem;
 }
 

@@ -845,8 +845,7 @@ transformColumnRef(ParseState *pstate, ColumnRef *cref)
 				errorMissingColumn(pstate, relname, colname, cref->location);
 				break;
 			case CRERR_NO_RTE:
-				errorMissingRTE(pstate, makeRangeVar(nspname, relname,
-													 cref->location));
+				errorMissingRTE(pstate, cref);
 				break;
 			case CRERR_TOO_MANY:
 				ereport(ERROR,

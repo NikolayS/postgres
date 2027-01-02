@@ -45,6 +45,7 @@
 #include "tcop/tcopprot.h"
 #include "tcop/utility.h"
 #include "utils/acl.h"
+#include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
@@ -75,6 +76,8 @@ typedef struct ClusterRequest
 	int			statement_timeout;
 	NameData	schema;
 	NameData	relation;
+	int			ncols;			/* zero means no projection */
+	bool		selected[MaxTupleAttributeNumber];
 	Size		queue_offset;
 } ClusterRequest;
 
@@ -89,6 +92,7 @@ typedef struct ClusterResult
 	TupleDesc	desc;
 	Tuplestorestate *store;
 	bool		described;
+	float4		rows;
 	char	   *tag;
 } ClusterResult;
 
@@ -190,6 +194,14 @@ check_cluster_attribute(Form_pg_attribute attr, bool table)
 					 errhint("Use pg_cluster_query to select only supported columns.") :
 					 errhint("Cast the column to a supported type in the target database.")));
 	}
+
+	if (table && OidIsValid(attr->attcollation) &&
+		attr->attcollation != DEFAULT_COLLATION_OID &&
+		attr->attcollation != C_COLLATION_OID)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("unsupported collation for cluster table column \"%s\"",
+						NameStr(attr->attname))));
 }
 
 /*
@@ -198,7 +210,7 @@ check_cluster_attribute(Form_pg_attribute attr, bool table)
  * (and holes from dropped columns) have no meaning to the caller.
  */
 static void
-send_cluster_description(TupleDesc desc, bool table)
+send_cluster_description(TupleDesc desc, bool table, float4 rows)
 {
 	StringInfoData buf;
 	int			ncols = 0;
@@ -213,6 +225,7 @@ send_cluster_description(TupleDesc desc, bool table)
 
 	pq_beginmessage(&buf, CLUSTER_DESC);
 	pq_sendint16(&buf, ncols);
+	pq_sendfloat4(&buf, rows);
 	for (int i = 0; i < desc->natts; i++)
 	{
 		Form_pg_attribute att = TupleDescAttr(desc, i);
@@ -220,13 +233,6 @@ send_cluster_description(TupleDesc desc, bool table)
 		if (att->attisdropped)
 			continue;
 		check_cluster_attribute(att, table);
-		if (table && OidIsValid(att->attcollation) &&
-			att->attcollation != DEFAULT_COLLATION_OID &&
-			att->attcollation != C_COLLATION_OID)
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("unsupported collation for cluster table column \"%s\"",
-							NameStr(att->attname))));
 		pq_sendstring(&buf, NameStr(att->attname));
 		pq_sendint32(&buf, att->atttypid);
 		pq_sendint32(&buf, att->atttypmod);
@@ -241,6 +247,7 @@ receive_description(StringInfo msg, ClusterRequest *request, ClusterResult *resu
 {
 	int			ncols = pq_getmsgint(msg, 2);
 
+	result->rows = pq_getmsgfloat4(msg);
 	if (request->describe)
 		result->desc = CreateTemplateTupleDesc(ncols);
 	else
@@ -277,10 +284,14 @@ receive_description(StringInfo msg, ClusterRequest *request, ClusterResult *resu
 				ereport(ERROR,
 						(errcode(ERRCODE_DATATYPE_MISMATCH),
 						 errmsg("cluster query result does not match the expected row type"),
-						 errdetail("Column %d has an unexpected name or type.", i + 1)));
+						 errdetail("Column %d has an unexpected name or type.", i + 1),
+						 request->function == F_PG_CLUSTER_TABLE ?
+						 errhint("Check the target definition and recreate the view or prepare the statement again.") : 0));
 		}
 	}
 	pq_getmsgend(msg);
+	if (request->describe)
+		TupleDescFinalize(result->desc);
 }
 
 /*
@@ -545,7 +556,7 @@ cluster_table_names(ClusterRequest *request, const char *schema, const char *rel
 }
 
 TupleDesc
-DescribeClusterTable(const RangeVar *relation)
+DescribeClusterTable(const RangeVar *relation, float4 *rows)
 {
 	ClusterRequest request = {0};
 	ClusterResult result = {0};
@@ -553,6 +564,7 @@ DescribeClusterTable(const RangeVar *relation)
 	cluster_table_names(&request, relation->schemaname, relation->relname);
 	request.describe = true;
 	run_cluster_request(&request, relation->catalogname, "", &result);
+	*rows = result.rows;
 	return result.desc;
 }
 
@@ -583,6 +595,20 @@ pg_cluster_table(PG_FUNCTION_ARGS)
 {
 	ClusterRequest request = {0};
 
+	if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2))
+		PG_RETURN_NULL();
+	if (!PG_ARGISNULL(3))
+	{
+		ArrayType  *mask = PG_GETARG_ARRAYTYPE_P(3);
+
+		if (ARR_NDIM(mask) != 1 || ARR_DIMS(mask)[0] > MaxTupleAttributeNumber ||
+			ARR_HASNULL(mask))
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("invalid column mask for cluster table")));
+		request.ncols = ARR_DIMS(mask)[0];
+		memcpy(request.selected, ARR_DATA_PTR(mask), request.ncols * sizeof(bool));
+	}
 	cluster_table_names(&request, text_to_cstring(PG_GETARG_TEXT_PP(1)),
 						text_to_cstring(PG_GETARG_TEXT_PP(2)));
 	return cluster_rows(fcinfo, &request, "");
@@ -594,18 +620,72 @@ pg_cluster_table(PG_FUNCTION_ARGS)
  * of the caller's statement.  The scan itself goes through the normal
  * rewriter and executor, including row security.
  */
-static void
-describe_cluster_table(ClusterRequest *request)
+static Relation
+open_cluster_table(ClusterRequest *request)
 {
 	RangeVar   *rv;
 	Relation	rel;
+	Oid			relid;
 
 	rv = makeRangeVar(NameStr(request->schema), NameStr(request->relation), -1);
 	rel = table_openrv(rv, AccessShareLock);
-	if (pg_class_aclcheck(RelationGetRelid(rel), GetUserId(), ACL_SELECT) != ACLCHECK_OK)
+	relid = RelationGetRelid(rel);
+	if (pg_class_aclcheck(relid, GetUserId(), ACL_SELECT) != ACLCHECK_OK &&
+		pg_attribute_aclcheck_all(relid, GetUserId(), ACL_SELECT,
+								  ACLMASK_ANY) != ACLCHECK_OK)
 		aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_TABLE, rv->relname);
-	send_cluster_description(RelationGetDescr(rel), true);
-	table_close(rel, AccessShareLock);
+	return rel;
+}
+
+/*
+ * Keep the original row shape, but omit references to unneeded columns.
+ * The target's normal parser checks SELECT on exactly the requested columns.
+ * Holding the relation lock through execution keeps this projection valid.
+ */
+static char *
+cluster_table_query(ClusterRequest *request)
+{
+	Relation	rel = open_cluster_table(request);
+	TupleDesc	desc = RelationGetDescr(rel);
+	StringInfoData sql;
+	int			ncols = 0;
+
+	initStringInfo(&sql);
+	appendStringInfoString(&sql, "SELECT ");
+	Assert(desc->natts <= MaxTupleAttributeNumber);
+	for (int i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+		const char *name;
+
+		if (att->attisdropped)
+			continue;
+		name = quote_identifier(NameStr(att->attname));
+		if (ncols)
+			appendStringInfoString(&sql, ", ");
+		if (!request->ncols || request->selected[ncols])
+			appendStringInfoString(&sql, name);
+		else
+		{
+			check_cluster_attribute(att, true);
+			appendStringInfo(&sql, "NULL::%s",
+							 format_type_with_typemod(att->atttypid, att->atttypmod));
+			if (att->attcollation == C_COLLATION_OID)
+				appendStringInfoString(&sql, " COLLATE pg_catalog.\"C\"");
+			appendStringInfo(&sql, " AS %s", name);
+		}
+		ncols++;
+	}
+	if (request->ncols && ncols != request->ncols)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATATYPE_MISMATCH),
+				 errmsg("cluster table column count has changed"),
+				 errhint("Check the target definition and recreate the view or prepare the statement again.")));
+	appendStringInfo(&sql, " FROM %s",
+					 quote_qualified_identifier(NameStr(request->schema),
+												NameStr(request->relation)));
+	table_close(rel, NoLock);
+	return sql.data;
 }
 
 /* Never let a concurrent index operation wait for its caller's snapshot. */
@@ -664,9 +744,7 @@ execute_cluster_query(ClusterRequest *request, QueryCompletion *qc)
 
 	oldcontext = MemoryContextSwitchTo(MessageContext);
 	if (request->function == F_PG_CLUSTER_TABLE)
-		sql = psprintf("SELECT * FROM %s",
-					   quote_qualified_identifier(NameStr(request->schema),
-												  NameStr(request->relation)));
+		sql = cluster_table_query(request);
 	debug_query_string = sql;
 	pgstat_report_activity(STATE_RUNNING, sql);
 	statements = pg_parse_query(sql);
@@ -702,7 +780,7 @@ execute_cluster_query(ClusterRequest *request, QueryCompletion *qc)
 	PortalStart(portal, NULL, 0, InvalidSnapshot);
 	if (rows)
 	{
-		send_cluster_description(portal->tupDesc, request->function == F_PG_CLUSTER_TABLE);
+		send_cluster_description(portal->tupDesc, request->function == F_PG_CLUSTER_TABLE, 0);
 		receiver.mydest = DestTupleQueue;
 		receiver.receiveSlot = send_cluster_row;
 	}
@@ -766,7 +844,10 @@ ClusterWorkerMain(Datum main_arg)
 	InitializeQueryCompletion(&qc);
 	if (request->describe)
 	{
-		describe_cluster_table(request);
+		Relation	rel = open_cluster_table(request);
+
+		send_cluster_description(RelationGetDescr(rel), true, rel->rd_rel->reltuples);
+		table_close(rel, AccessShareLock);
 		SetQueryCompletion(&qc, CMDTAG_SELECT, 0);
 	}
 	else

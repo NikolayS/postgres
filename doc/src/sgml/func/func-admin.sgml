@@ -2591,17 +2591,24 @@ SELECT pg_cluster_exec('inventory',
       <function>pg_cluster_table</function> (
       <parameter>database</parameter> <type>text</type>,
       <parameter>schema</parameter> <type>text</type>,
-      <parameter>relation</parameter> <type>text</type> )
+      <parameter>relation</parameter> <type>text</type>,
+      <parameter>column_mask</parameter> <type>boolean[]</type> )
       <returnvalue>setof record</returnvalue>
      </term>
      <listitem>
       <para>
-       Reads all columns of a relation in a read-only transaction.
-       The three-part name syntax in <xref linkend="ddl-schemas-create"/>
-       supplies the column definitions automatically.  An explicit call
-       must supply the original column names, types, type modifiers and
-       collations.  This function accepts identifiers as data and does
-       not require permission to run arbitrary queries.
+       Implements the three-part name syntax in
+       <xref linkend="ddl-schemas-create"/>.  The parser supplies the
+       column definitions and a Boolean array indicating which columns
+       the query references.  The worker substitutes nulls for unneeded
+       columns.  This function accepts identifiers as data and does not
+       require permission to run arbitrary queries.
+      </para>
+      <para>
+       An explicit call must supply the original column names, types,
+       type modifiers and collations.  Specify one non-null Boolean
+       per column in table order, omitting dropped columns, or pass
+       <literal>NULL</literal> to read every column.
       </para>
      </listitem>
     </varlistentry>
@@ -2614,7 +2621,7 @@ SELECT pg_cluster_exec('inventory',
     to read tables using three-part names, run the following in each
     database:
 <programlisting>
-GRANT EXECUTE ON FUNCTION pg_cluster_table(text, text, text) TO analyst;
+GRANT EXECUTE ON FUNCTION pg_cluster_table(text, text, text, boolean[]) TO analyst;
 </programlisting>
     The worker uses the authenticated login role.  The role must have
     <literal>LOGIN</literal>, <literal>CONNECT</literal> on the target

@@ -16,6 +16,6 @@
 #include "nodes/primnodes.h"
 
 extern void ClusterWorkerMain(Datum main_arg);
-extern TupleDesc DescribeClusterTable(const RangeVar *relation);
+extern TupleDesc DescribeClusterTable(const RangeVar *relation, float4 *rows);
 
 #endif
