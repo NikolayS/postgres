@@ -32,6 +32,11 @@ INSERT INTO "Mixed.Case"."has""quotes" VALUES (42);
 CREATE TABLE payload (s text, a int[]);
 ALTER TABLE payload ALTER COLUMN s SET STORAGE EXTERNAL;
 INSERT INTO payload VALUES (repeat('abcdef', 50000), ARRAY[1, 2, 3]);
+CREATE TABLE empty_t ();
+CREATE VIEW part_numbers AS SELECT id FROM part;
+CREATE TABLE names (id int, label name COLLATE "default",
+                    labels name[] COLLATE "default");
+INSERT INTO names VALUES (1, 'part', ARRAY['test']);
 CREATE TYPE mood AS ENUM ('happy');
 CREATE TABLE custom (m mood);
 CREATE TABLE estimated AS SELECT n id FROM generate_series(1, 73) n;
@@ -112,6 +117,7 @@ for my $sql (
 	'SELECT * FROM inventory.public.part FOR UPDATE',
 	'SELECT * FROM parts FOR SHARE',
 	'SELECT * FROM inventory.public.custom',
+	'SELECT count(*) FROM inventory.public.empty_t',
 	'BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT * FROM inventory.public.part',
 	'DELETE FROM inventory.public.part')
 {
@@ -131,6 +137,45 @@ check_error(
 check_error(
 	q{SELECT * FROM pg_cluster_table('inventory','public','part',
  ARRAY[true, NULL]) AS p(id int, descr varchar(16) COLLATE "C")}, '22023');
+
+is( $node->safe_psql(
+		'postgres', q{
+SELECT count(*) FROM inventory.public.names}),
+	'1',
+	'omitting a name column preserves its nonstandard collation');
+is( $node->safe_psql(
+		'postgres', q{
+CREATE TEMP TABLE masks (m boolean[]);
+INSERT INTO masks VALUES (ARRAY[true,NULL]);
+UPDATE masks SET m[2] = false;
+SELECT p.id, p.descr IS NULL FROM masks,
+ pg_cluster_table('inventory','public','part',m)
+ AS p(id int, descr varchar(16) COLLATE "C") WHERE p.id = 1}),
+	'1|t',
+	'mask with an unused null bitmap');
+
+is( $node->safe_psql(
+		'postgres', q{
+SELECT count(*) FROM pg_cluster_table(NULL, 'public', 'part', NULL) AS p(id int)}
+	),
+	'0',
+	'a null table identifier gives no rows');
+is( $node->safe_psql(
+		'postgres', q{
+SELECT id, l.descr, r.descr FROM part l FULL JOIN inventory.public.part r
+ USING (id) ORDER BY id}),
+	"1|local|remote\n2||",
+	'merged column and outer join preserve the correct values');
+is( $node->safe_psql(
+		'postgres', q{
+BEGIN;
+UPDATE part l SET descr = r.descr FROM inventory.public.part r
+ WHERE l.id = r.id RETURNING l.descr;
+DELETE FROM part l USING inventory.public.part_numbers r
+ WHERE l.id = r.id RETURNING l.id;
+ROLLBACK;}),
+	"remote\n1",
+	'local DML can read remote tables and views');
 
 # Neither describing nor scanning a table requires arbitrary SQL access.
 my @login = ('--username' => 'regress_reader');

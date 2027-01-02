@@ -3524,8 +3524,9 @@ SELECT p.id, p.descr FROM inventory.public.part AS p WHERE p.id = 1;
    </para>
 
    <para>
-    All columns must have supported types and use their default
-    collation or <literal>C</literal>.  The default collation is
+    A table must have at least one column.  All columns, including
+    unreferenced columns, must have supported types and use the
+    database default collation or <literal>C</literal>.  The default collation is
     interpreted in the calling database.  The scan does not expose
     system columns, support <literal>ONLY</literal> or row locking,
     or allow the remote relation as a modification target.

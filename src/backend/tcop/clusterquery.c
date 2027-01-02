@@ -598,14 +598,18 @@ pg_cluster_table(PG_FUNCTION_ARGS)
 {
 	ClusterRequest request = {0};
 
+	/* A null identifier means an empty set, as for a strict SRF. */
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2))
+	{
+		InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC | MAT_SRF_BLESS);
 		PG_RETURN_NULL();
+	}
 	if (!PG_ARGISNULL(3))
 	{
 		ArrayType  *mask = PG_GETARG_ARRAYTYPE_P(3);
 
 		if (ARR_NDIM(mask) != 1 || ARR_DIMS(mask)[0] > MaxTupleAttributeNumber ||
-			ARR_HASNULL(mask))
+			array_contains_nulls(mask))
 			ereport(ERROR,
 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 					 errmsg("invalid column mask for cluster table")));
@@ -675,6 +679,8 @@ cluster_table_query(ClusterRequest *request)
 							 format_type_with_typemod(att->atttypid, att->atttypmod));
 			if (att->attcollation == C_COLLATION_OID)
 				appendStringInfoString(&sql, " COLLATE pg_catalog.\"C\"");
+			else if (att->attcollation == DEFAULT_COLLATION_OID)
+				appendStringInfoString(&sql, " COLLATE pg_catalog.\"default\"");
 			appendStringInfo(&sql, " AS %s", name);
 		}
 		ncols++;
